@@ -63,11 +63,27 @@ function parseTimestampMs(value: string | undefined): number {
 export function isValidCutPointMessage(message: AgentLikeMessage): boolean {
 	switch (message.role) {
 		case "user":
-		case "assistant":
 		case "bashExecution":
 		case "custom":
 		case "branchSummary":
 			return true;
+		case "assistant": {
+			if (message.stopReason === "error" || message.stopReason === "aborted") {
+				return false;
+			}
+			if (!Array.isArray(message.content) || message.content.length === 0) {
+				return false;
+			}
+			return message.content.some((part) => {
+				if (part.type === "text") {
+					return typeof part.text === "string" && part.text.trim().length > 0;
+				}
+				if (part.type === "thinking") {
+					return typeof part.thinking === "string" && part.thinking.trim().length > 0;
+				}
+				return true;
+			});
+		}
 		case "toolResult":
 		case "system":
 		case "compactionSummary":
@@ -157,7 +173,11 @@ export function buildSimpleProjection(
 					tokensBefore: typeof entry.tokensBefore === "number" ? entry.tokensBefore : 0,
 					timestamp: parseTimestampMs(entry.timestamp),
 				};
-				projected.push({ sourceEntry: entry, messages: [summaryMsg] });
+				const messages: AgentLikeMessage[] =
+					isRecord(entry.systemMessage) && entry.systemMessage.role === "system"
+						? [entry.systemMessage as AgentLikeMessage, summaryMsg]
+						: [summaryMsg];
+				projected.push({ sourceEntry: entry, messages });
 			} else {
 				projected.push({ sourceEntry: entry, messages: [] });
 			}
@@ -229,6 +249,73 @@ function extractToolPath(args: Record<string, unknown>): string | null {
 	return null;
 }
 
+const CODEMODE_TOOL_CALL_RE = /\btools\.([a-zA-Z_][a-zA-Z0-9_]*)\s*\(\s*\{/g;
+const CODEMODE_PATH_PROP_RE =
+	/\b(?:path|file_path|filePath)\s*:\s*(?:"([^"\\\r\n]+)"|'([^'\\\r\n]+)'|`([^`\\$\r\n]+)`)/;
+
+function extractBalancedObjectSlice(source: string, openBraceIdx: number): string | null {
+	let depth = 0;
+	let quote: string | null = null;
+	let escaped = false;
+
+	for (let i = openBraceIdx; i < source.length; i++) {
+		const ch = source[i];
+		if (quote !== null) {
+			if (escaped) {
+				escaped = false;
+			} else if (ch === "\\") {
+				escaped = true;
+			} else if (ch === quote) {
+				quote = null;
+			}
+			continue;
+		}
+		if (ch === "\"" || ch === "'" || ch === "`") {
+			quote = ch;
+			continue;
+		}
+		if (ch === "{") {
+			depth++;
+		} else if (ch === "}") {
+			depth--;
+			if (depth === 0) {
+				return source.slice(openBraceIdx + 1, i);
+			}
+		}
+	}
+	return null;
+}
+
+function extractCodemodeFileOperations(
+	code: string,
+	readSet: Set<string>,
+	modifiedSet: Set<string>,
+): void {
+	CODEMODE_TOOL_CALL_RE.lastIndex = 0;
+	let match: RegExpExecArray | null;
+	while ((match = CODEMODE_TOOL_CALL_RE.exec(code)) !== null) {
+		const op = match[1].toLowerCase();
+		if (!MODIFIED_TOOL_NAMES.has(op) && !READ_TOOL_NAMES.has(op)) {
+			continue;
+		}
+		const openBraceIdx = match.index + match[0].length - 1;
+		const body = extractBalancedObjectSlice(code, openBraceIdx);
+		if (!body) {
+			continue;
+		}
+		const pathMatch = CODEMODE_PATH_PROP_RE.exec(body);
+		const filePath = (pathMatch?.[1] ?? pathMatch?.[2] ?? pathMatch?.[3] ?? "").trim();
+		if (filePath.length === 0) {
+			continue;
+		}
+		if (MODIFIED_TOOL_NAMES.has(op)) {
+			modifiedSet.add(filePath);
+		} else {
+			readSet.add(filePath);
+		}
+	}
+}
+
 export function extractFileOperations(
 	compactedEntries: readonly ProjectedEntryLike[],
 	previousDetails?: unknown,
@@ -265,6 +352,10 @@ export function extractFileOperations(
 				const toolName = typeof part.name === "string" ? part.name.trim().toLowerCase() : "";
 				const args = isRecord(part.arguments) ? part.arguments : null;
 				if (!toolName || !args) {
+					continue;
+				}
+				if (toolName === "codemode" && typeof args.code === "string") {
+					extractCodemodeFileOperations(args.code, readSet, modifiedSet);
 					continue;
 				}
 				const filePath = extractToolPath(args);
@@ -317,6 +408,34 @@ function isCompactionSummaryWrapper(text: string): boolean {
 	);
 }
 
+const LOW_SIGNAL_USER_MESSAGES = new Set([
+	"continue",
+	"go on",
+	"proceed",
+	"resume",
+	"keep going",
+	"next",
+	"ok",
+	"okay",
+	"继续",
+	"继续工作",
+	"继续做",
+	"继续吧",
+	"继续执行",
+	"好的",
+	"好",
+	"嗯",
+]);
+
+function normalizeUserGoalKey(text: string): string {
+	return text.replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+function isLowSignalContinuationMessage(normalized: string): boolean {
+	const stripped = normalized.replace(/[.!?,;。！？，；]+$/u, "").trim();
+	return LOW_SIGNAL_USER_MESSAGES.has(stripped);
+}
+
 export function extractRetainedUserGoals(
 	compactedEntries: readonly ProjectedEntryLike[],
 	maxTokens: number,
@@ -326,6 +445,7 @@ export function extractRetainedUserGoals(
 	}
 
 	const selected: RetainedUserGoal[] = [];
+	const seenNormalized = new Set<string>();
 	let usedTokens = 0;
 
 	for (let i = compactedEntries.length - 1; i >= 0; i--) {
@@ -339,6 +459,12 @@ export function extractRetainedUserGoals(
 			if (text.length === 0 || isCompactionSummaryWrapper(text)) {
 				continue;
 			}
+
+			const normalizedKey = normalizeUserGoalKey(text);
+			if (isLowSignalContinuationMessage(normalizedKey) || seenNormalized.has(normalizedKey)) {
+				continue;
+			}
+			seenNormalized.add(normalizedKey);
 
 			const estimatedTokens = Math.ceil(text.length / 4);
 			const remainingTokens = maxTokens - usedTokens;
@@ -484,6 +610,17 @@ export function buildHybridRetentionPlan(
 	};
 }
 
+function hasStandaloneBlockTag(body: string, tagName: string): boolean {
+	const openRe = new RegExp(`^\\s*<${tagName}>\\s*$`, "m");
+	const closeRe = new RegExp(`^\\s*</${tagName}>\\s*$`, "m");
+	const openMatch = openRe.exec(body);
+	if (!openMatch) {
+		return false;
+	}
+	const afterOpen = body.slice(openMatch.index + openMatch[0].length);
+	return closeRe.test(afterOpen);
+}
+
 export function formatCompactionSummary(
 	summaryBody: string,
 	plan: Pick<HybridRetentionPlan, "retainedUserGoals" | "fileOps">,
@@ -494,9 +631,7 @@ export function formatCompactionSummary(
 		sections.push(trimmedBody);
 	}
 
-	const hasRetainedGoalsBlock =
-		trimmedBody.includes(RETAINED_USER_GOALS_OPEN) &&
-		trimmedBody.includes(RETAINED_USER_GOALS_CLOSE);
+	const hasRetainedGoalsBlock = hasStandaloneBlockTag(trimmedBody, "retained-user-goals");
 	if (plan.retainedUserGoals.length > 0 && !hasRetainedGoalsBlock) {
 		const goalLines = plan.retainedUserGoals.map((goal) => `- ${goal.text}`);
 		sections.push(
@@ -504,14 +639,12 @@ export function formatCompactionSummary(
 		);
 	}
 
-	const hasReadFilesBlock =
-		trimmedBody.includes("<read-files>") && trimmedBody.includes("</read-files>");
+	const hasReadFilesBlock = hasStandaloneBlockTag(trimmedBody, "read-files");
 	if (plan.fileOps.readFiles.length > 0 && !hasReadFilesBlock) {
 		sections.push(["<read-files>", ...plan.fileOps.readFiles, "</read-files>"].join("\n"));
 	}
 
-	const hasModifiedFilesBlock =
-		trimmedBody.includes("<modified-files>") && trimmedBody.includes("</modified-files>");
+	const hasModifiedFilesBlock = hasStandaloneBlockTag(trimmedBody, "modified-files");
 	if (plan.fileOps.modifiedFiles.length > 0 && !hasModifiedFilesBlock) {
 		sections.push(
 			["<modified-files>", ...plan.fileOps.modifiedFiles, "</modified-files>"].join("\n"),

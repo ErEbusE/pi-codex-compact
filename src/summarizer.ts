@@ -198,7 +198,21 @@ function estimateContentChars(content: string | readonly ContentPart[]): number 
 }
 
 function estimateMessageTokens(message: LlmLikeMessage): number {
-	const chars = estimateContentChars(message.content) + MESSAGE_OVERHEAD_CHARS;
+	let chars = estimateContentChars(message.content) + MESSAGE_OVERHEAD_CHARS;
+	if (message.role === "system") {
+		const sections = message.sections;
+		if (sections && typeof sections === "object") {
+			for (const value of Object.values(sections as Record<string, unknown>)) {
+				if (typeof value === "string") {
+					chars += value.length;
+				}
+			}
+		}
+		const toolsAdded = message.toolsAdded;
+		if (Array.isArray(toolsAdded) && toolsAdded.length > 0) {
+			chars += safeJsonStringify(toolsAdded).length;
+		}
+	}
 	return Math.ceil(chars / 4);
 }
 
@@ -513,17 +527,47 @@ export function isContextOverflowErrorMessage(errorMessage: string | undefined):
 	return false;
 }
 
+export interface ConvertAgentMessagesOptions {
+	/**
+	 * When true, preserves transcript `role: "system"` messages (including Pi 1.6.0
+	 * leading `sections` / `toolsAdded` and mid-conversation delta system messages)
+	 * so providers receive a byte-identical cached prefix.
+	 */
+	preserveSystemMessages?: boolean;
+}
+
+function transcriptHasDeclaredTools(messages: readonly LlmLikeMessage[]): boolean {
+	for (const message of messages) {
+		if (
+			message.role === "system" &&
+			Array.isArray(message.toolsAdded) &&
+			message.toolsAdded.length > 0
+		) {
+			return true;
+		}
+	}
+	return false;
+}
+
 /**
  * Converts AgentLikeMessages to provider-safe LlmLikeMessages while preserving
  * valid user/assistant/toolResult prefixes intact for prompt-cache hits.
  */
-export function convertAgentMessagesToLlm(messages: readonly AgentLikeMessage[]): LlmLikeMessage[] {
+export function convertAgentMessagesToLlm(
+	messages: readonly AgentLikeMessage[],
+	options?: ConvertAgentMessagesOptions,
+): LlmLikeMessage[] {
+	const preserveSystem = options?.preserveSystemMessages === true;
 	const raw: LlmLikeMessage[] = [];
 
 	for (const message of messages) {
 		switch (message.role) {
 			case "system":
-				// System prompt is sent via request.systemPrompt.
+				if (preserveSystem) {
+					raw.push(
+						message.content == null ? { ...message, content: "" } : message,
+					);
+				}
 				break;
 			case "bashExecution":
 				if (!message.excludeFromContext) {
@@ -567,6 +611,10 @@ export function convertAgentMessagesToLlm(messages: readonly AgentLikeMessage[])
 	const sanitized: LlmLikeMessage[] = [];
 	for (let i = 0; i < raw.length; i++) {
 		const current = raw[i];
+		if (current.role === "system") {
+			sanitized.push(current);
+			continue;
+		}
 		if (current.role === "user") {
 			sanitized.push(current);
 			continue;
@@ -709,12 +757,18 @@ export function preTrimLargeToolResults(
 export function dropOldestMessageGroup(
 	messages: readonly LlmLikeMessage[],
 ): LlmLikeMessage[] | null {
-	if (messages.length <= 1) {
+	let leadingSystemCount = 0;
+	while (leadingSystemCount < messages.length && messages[leadingSystemCount].role === "system") {
+		leadingSystemCount++;
+	}
+
+	const conversationCount = messages.length - leadingSystemCount;
+	if (conversationCount <= 1) {
 		return null;
 	}
 
-	let nextIndex = 1;
-	const dropped = messages[0];
+	let nextIndex = leadingSystemCount + 1;
+	const dropped = messages[leadingSystemCount];
 
 	if (dropped.role === "assistant") {
 		const droppedToolCallIds = new Set<string>();
@@ -730,8 +784,9 @@ export function dropOldestMessageGroup(
 		}
 	}
 
-	// Continue advancing past any leading non-user messages (assistant, toolResult, etc.,
-	// plus their paired toolResults) so index 0 always starts with role === "user".
+	// Continue advancing past any leading non-user messages (assistant, toolResult, mid-convo system,
+	// etc., plus their paired toolResults) so the conversation after any leading system message
+	// always starts with role === "user".
 	while (nextIndex < messages.length && messages[nextIndex].role !== "user") {
 		nextIndex++;
 	}
@@ -740,6 +795,9 @@ export function dropOldestMessageGroup(
 		return null;
 	}
 
+	if (leadingSystemCount > 0) {
+		return [...messages.slice(0, leadingSystemCount), ...messages.slice(nextIndex)];
+	}
 	return messages.slice(nextIndex);
 }
 
@@ -899,23 +957,43 @@ export async function summarizeForCompaction(input: SummarizeInput): Promise<Sum
 	// Primary Path: Cache-Friendly Same-Prefix Summarization
 	// ------------------------------------------------------------------------
 	if (input.config.cacheFriendlyPrefix) {
-		const converted = convertAgentMessagesToLlm(input.activeMessages);
-		if (converted.length > 0) {
-			const extraOverheadTokens = estimateRequestOverheadTokens(input.tools, instructionText);
+		const converted = convertAgentMessagesToLlm(input.activeMessages, {
+			preserveSystemMessages: true,
+		});
+		const hasConversationMessages = converted.some((message) => message.role !== "system");
+		if (hasConversationMessages) {
+			const hasLeadingSystem = converted.length > 0 && converted[0].role === "system";
+			const transcriptDeclaresTools = transcriptHasDeclaredTools(converted);
+
+			let preparedMessages: LlmLikeMessage[] = converted;
+			if (hasLeadingSystem && !transcriptDeclaresTools && input.tools && input.tools.length > 0) {
+				preparedMessages = [
+					{
+						...converted[0],
+						toolsAdded: input.tools,
+					},
+					...converted.slice(1),
+				];
+			}
+
+			const requestSystemPrompt = hasLeadingSystem ? undefined : input.systemPrompt;
+			const requestTools = hasLeadingSystem ? undefined : input.tools;
+			const hasDeclaredTools =
+				transcriptDeclaresTools || Boolean(input.tools && input.tools.length > 0);
+
+			const extraOverheadTokens = estimateRequestOverheadTokens(requestTools, instructionText);
 			const trimmed = preTrimLargeToolResults(
-				converted,
+				preparedMessages,
 				input.model.contextWindow,
 				input.config.summaryOutputReserveTokens,
 				input.config.preTrimToolResultMaxChars,
-				input.systemPrompt,
+				requestSystemPrompt,
 				extraOverheadTokens,
 			);
 			let workingMessages: LlmLikeMessage[] = trimmed.messages;
 			preTrimmedToolResults = trimmed.trimmedCount;
 
 			const maxRetries = Math.max(0, input.config.maxOverflowDropRetries);
-			const requestTools = input.tools;
-			const hasTools = Boolean(requestTools && requestTools.length > 0);
 
 			for (let attempt = 0; attempt <= maxRetries; attempt++) {
 				throwIfAborted(input.signal);
@@ -928,10 +1006,10 @@ export async function summarizeForCompaction(input: SummarizeInput): Promise<Sum
 
 				const request: SummaryModelRequest = {
 					model: input.model,
-					systemPrompt: input.systemPrompt,
+					systemPrompt: requestSystemPrompt,
 					tools: requestTools,
 					messages: [...workingMessages, instructionMessage],
-					...(hasTools ? { toolChoice: "none" as const } : {}),
+					...(hasDeclaredTools ? { toolChoice: "none" as const } : {}),
 					sessionId: input.sessionId,
 					cacheRetention: undefined,
 					reasoning: input.thinkingLevel,

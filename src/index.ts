@@ -224,9 +224,9 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 				const stream = ctx.modelRegistry.streamSimple(
 					req.model,
 					{
-						systemPrompt: req.systemPrompt,
+						...(req.systemPrompt !== undefined ? { systemPrompt: req.systemPrompt } : {}),
 						messages: req.messages,
-						tools: req.tools,
+						...(req.tools !== undefined ? { tools: req.tools } : {}),
 					},
 					{
 						...(req.toolChoice !== undefined ? { toolChoice: req.toolChoice } : {}),

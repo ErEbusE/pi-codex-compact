@@ -155,6 +155,7 @@ export interface SessionEntryLike {
 	summary?: string;
 	firstKeptEntryId?: string;
 	tokensBefore?: number;
+	systemMessage?: SystemLikeMessage;
 	details?: unknown;
 	fromHook?: boolean;
 	usage?: TokenUsage;

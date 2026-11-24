@@ -1153,4 +1153,72 @@ describe("summarizeForCompaction", () => {
 		assert.ok(fallbackText.includes(UPDATE_SUMMARIZATION_PROMPT));
 		assert.ok(fallbackText.includes("Keep API names intact."));
 	});
+
+	it("preserves Pi 1.6.0 leading and mid-conversation system messages verbatim for prompt cache hits", async () => {
+		const leadingSystem: AgentLikeMessage = {
+			role: "system",
+			content: "",
+			sections: { preamble: "Original base prompt", tools: "<tools>...</tools>" },
+			toolsAdded: BASE_TOOLS,
+			timestamp: 1,
+		};
+		const midDeltaSystem: AgentLikeMessage = {
+			role: "system",
+			content: "",
+			sections: { project_context: "AGENTS.md created mid-session" },
+			timestamp: 4,
+		};
+		const activeMessages: AgentLikeMessage[] = [
+			leadingSystem,
+			userMsg("Turn 1", 2),
+			assistantTextMsg("Reply 1", { timestamp: 3 }),
+			midDeltaSystem,
+			userMsg("Turn 2", 5),
+			assistantTextMsg("Reply 2", { timestamp: 6 }),
+		];
+
+		const converted = convertAgentMessagesToLlm(activeMessages, { preserveSystemMessages: true });
+		assert.equal(converted[0], leadingSystem);
+		assert.equal(converted[3], midDeltaSystem);
+
+		// dropOldestMessageGroup keeps leading system intact while dropping oldest user/assistant group
+		const dropped = dropOldestMessageGroup(converted);
+		assert.ok(dropped);
+		assert.equal(dropped[0], leadingSystem);
+		assert.equal(dropped[1].role, "user");
+		assert.equal(dropped[1].content, "Turn 2");
+
+		const capturedRequests: SummaryModelRequest[] = [];
+		const result = await summarizeForCompaction({
+			model: BASE_MODEL,
+			systemPrompt: "Merged system prompt with AGENTS.md that would bust cache",
+			tools: BASE_TOOLS,
+			activeMessages,
+			messagesToSummarize: activeMessages,
+			sessionId: "sess-cache",
+			config: makeConfig(),
+			runModel: async (req) => {
+				capturedRequests.push(req);
+				return assistantTextMsg("## Goal\nCache-preserving summary", {
+					usage: {
+						input: 200,
+						output: 80,
+						cacheRead: 50_000,
+						cacheWrite: 0,
+						totalTokens: 50_280,
+					},
+				});
+			},
+		});
+
+		assert.equal(capturedRequests.length, 1);
+		const req = capturedRequests[0];
+		// Leading system message already carries original prompt + toolsAdded -> omit context.systemPrompt & context.tools
+		assert.equal(req.systemPrompt, undefined);
+		assert.equal(req.tools, undefined);
+		assert.equal(req.toolChoice, "none");
+		assert.equal(req.messages[0], leadingSystem);
+		assert.equal(req.messages[3], midDeltaSystem);
+		assert.equal(result.cacheReadTokens, 50_000);
+	});
 });

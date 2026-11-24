@@ -42,9 +42,31 @@ function makeMessageEntry(id: string, message: AgentLikeMessage): SessionEntryLi
 	return makeEntry(id, "message", { message });
 }
 
-test("isValidCutPointMessage accepts valid roles and rejects toolResult/system/compactionSummary", () => {
+test("isValidCutPointMessage accepts valid roles and rejects toolResult/system/compactionSummary/error assistants", () => {
 	assert.equal(isValidCutPointMessage({ role: "user", content: "hi", timestamp: 1 }), true);
-	assert.equal(isValidCutPointMessage({ role: "assistant", content: [], timestamp: 1 }), true);
+	assert.equal(
+		isValidCutPointMessage({
+			role: "assistant",
+			content: [{ type: "text", text: "ok" }],
+			stopReason: "stop",
+			timestamp: 1,
+		}),
+		true,
+	);
+	assert.equal(
+		isValidCutPointMessage({ role: "assistant", content: [], stopReason: "error", timestamp: 1 }),
+		false,
+	);
+	assert.equal(
+		isValidCutPointMessage({
+			role: "assistant",
+			content: [{ type: "text", text: "partial" }],
+			stopReason: "aborted",
+			timestamp: 1,
+		}),
+		false,
+	);
+	assert.equal(isValidCutPointMessage({ role: "assistant", content: [], timestamp: 1 }), false);
 	assert.equal(
 		isValidCutPointMessage({ role: "bashExecution", command: "ls", output: "", timestamp: 1 }),
 		true,
@@ -337,4 +359,122 @@ test("formatCompactionSummary still appends blocks when prose mentions opening t
 	assert.ok(formatted.includes(`${RETAINED_USER_GOALS_OPEN}\n- Keep going\n${RETAINED_USER_GOALS_CLOSE}`));
 	assert.ok(formatted.includes("<read-files>\nsrc/a.ts\n</read-files>"));
 	assert.ok(formatted.includes("<modified-files>\nsrc/b.ts\n</modified-files>"));
+});
+
+test("formatCompactionSummary still appends blocks when prose mentions paired tags inline", () => {
+	const bodyWithInlinePairedMention =
+		"Historical goals are embedded as `<retained-user-goals>...</retained-user-goals>` alongside `<read-files>...</read-files>` and `<modified-files>...</modified-files>`.";
+	const formatted = formatCompactionSummary(bodyWithInlinePairedMention, {
+		retainedUserGoals: [{ entryId: "u1", timestamp: 1, text: "Preserve ORION codename", truncated: false }],
+		fileOps: { readFiles: ["src/a.ts"], modifiedFiles: ["src/b.ts"] },
+	});
+
+	assert.ok(
+		formatted.includes(`${RETAINED_USER_GOALS_OPEN}\n- Preserve ORION codename\n${RETAINED_USER_GOALS_CLOSE}`),
+	);
+	assert.ok(formatted.includes("<read-files>\nsrc/a.ts\n</read-files>"));
+	assert.ok(formatted.includes("<modified-files>\nsrc/b.ts\n</modified-files>"));
+});
+
+test("extractFileOperations parses codemode tools.read/write/edit calls including nested objects", () => {
+	const entries: SessionEntryLike[] = [
+		makeMessageEntry("a1", {
+			role: "assistant",
+			content: [
+				{
+					type: "toolCall",
+					id: "cm1",
+					name: "codemode",
+					arguments: {
+						code: `
+const [r1, e1, w1] = await Promise.allSettled([
+  tools.read({ path: "src/config.ts", offset: 1, limit: 50 }),
+  tools.edit({ edits: [{ oldText: "if (a) { b(); }", newText: "if (a) { c(); }" }], path: "src/summarizer.ts" }),
+  tools.write({ file_path: 'docs/DESIGN.md', content: "hello" }),
+]);
+`,
+					},
+				},
+			],
+			timestamp: 1,
+		}),
+	];
+
+	const ops = extractFileOperations(buildSimpleProjection(entries));
+	assert.deepEqual(ops.readFiles, ["src/config.ts"]);
+	assert.deepEqual(ops.modifiedFiles, ["docs/DESIGN.md", "src/summarizer.ts"]);
+});
+
+test("extractRetainedUserGoals filters low-signal continuation pings and deduplicates repeated goals", () => {
+	const entries: SessionEntryLike[] = [
+		makeMessageEntry("u1", { role: "user", content: "Preserve codename ORION in all docs.", timestamp: 1 }),
+		makeMessageEntry("u2", { role: "user", content: "继续工作", timestamp: 2 }),
+		makeMessageEntry("u3", { role: "user", content: "continue.", timestamp: 3 }),
+		makeMessageEntry("u4", { role: "user", content: "Preserve codename ORION in all docs.", timestamp: 4 }),
+		makeMessageEntry("u5", { role: "user", content: "继续工作，同时补全单测", timestamp: 5 }),
+		makeMessageEntry("u6", { role: "user", content: "继续工作！", timestamp: 6 }),
+	];
+
+	const goals = extractRetainedUserGoals(buildSimpleProjection(entries), 1000);
+	assert.deepEqual(
+		goals.map((g) => ({ id: g.entryId, text: g.text })),
+		[
+			{ id: "u4", text: "Preserve codename ORION in all docs." },
+			{ id: "u5", text: "继续工作，同时补全单测" },
+		],
+	);
+});
+
+test("buildHybridRetentionPlan skips error assistant cut points and buildSimpleProjection replays compaction systemMessage", () => {
+	const entries: SessionEntryLike[] = [
+		makeMessageEntry("u1", { role: "user", content: "A".repeat(400), timestamp: 1 }),
+		makeMessageEntry("a1", {
+			role: "assistant",
+			content: [{ type: "text", text: "B".repeat(400) }],
+			stopReason: "stop",
+			timestamp: 2,
+		}),
+		makeMessageEntry("err1", {
+			role: "assistant",
+			content: [],
+			stopReason: "error",
+			errorMessage: "429 rate limited",
+			timestamp: 3,
+		}),
+		makeMessageEntry("u2", { role: "user", content: "Next real user message", timestamp: 4 }),
+		makeMessageEntry("a2", {
+			role: "assistant",
+			content: [{ type: "text", text: "Done" }],
+			stopReason: "stop",
+			timestamp: 5,
+		}),
+	];
+
+	const plan = buildHybridRetentionPlan(
+		buildSimpleProjection(entries),
+		entries,
+		makeConfig({ keepRecentTokens: 40 }),
+	);
+	assert.ok(plan);
+	assert.equal(plan.firstKeptEntryId, "u2");
+
+	const replayedSystem = {
+		role: "system" as const,
+		content: "",
+		sections: { preamble: "base prompt" },
+		timestamp: 1,
+	};
+	const compEntries: SessionEntryLike[] = [
+		makeEntry("c1", "compaction", {
+			summary: "Window 1 summary",
+			firstKeptEntryId: "c1",
+			tokensBefore: 5000,
+			systemMessage: replayedSystem,
+		}),
+		makeMessageEntry("u3", { role: "user", content: "Window 2 turn", timestamp: 10 }),
+	];
+	const projected = buildSimpleProjection(compEntries);
+	assert.equal(projected[0].messages.length, 2);
+	assert.equal(projected[0].messages[0], replayedSystem);
+	assert.equal(projected[0].messages[1].role, "compactionSummary");
 });

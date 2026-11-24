@@ -1,0 +1,834 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import {
+	SERIALIZED_SYSTEM_PROMPT,
+	SUMMARIZATION_PROMPT,
+	UPDATE_SUMMARIZATION_PROMPT,
+	convertAgentMessagesToLlm,
+	dropOldestMessageGroup,
+	extractAssistantText,
+	isContextOverflowErrorMessage,
+	preTrimLargeToolResults,
+	serializeMessagesForFallback,
+	summarizeForCompaction,
+} from "../src/summarizer.ts";
+import type {
+	AgentLikeMessage,
+	AssistantLikeMessage,
+	LlmLikeMessage,
+	ModelLike,
+	ResolvedModelCompactConfig,
+	SummaryModelRequest,
+	ToolLike,
+	ToolResultLikeMessage,
+	UserLikeMessage,
+} from "../src/types.ts";
+
+// ============================================================================
+// Test Fixtures
+// ============================================================================
+
+const BASE_MODEL: ModelLike = {
+	provider: "anthropic",
+	id: "claude-sonnet-4-5",
+	contextWindow: 200_000,
+	maxTokens: 8192,
+};
+
+const BASE_TOOLS: ToolLike[] = [
+	{
+		name: "read",
+		description: "Read a file from disk",
+		parameters: { type: "object", properties: { path: { type: "string" } } },
+	},
+	{
+		name: "edit",
+		description: "Edit a file on disk",
+		parameters: { type: "object", properties: { path: { type: "string" } } },
+	},
+];
+
+function makeConfig(overrides: Partial<ResolvedModelCompactConfig> = {}): ResolvedModelCompactConfig {
+	return {
+		enabled: true,
+		scope: "total",
+		autoCompactPercent: 90,
+		hardWindowPercent: 95,
+		postTurnPercent: 80,
+		asyncEnabled: false,
+		asyncThresholdPercent: 75,
+		modelDownshiftEnabled: true,
+		keepRecentTokens: 12_000,
+		retainedUserMessagesMaxTokens: 4_000,
+		cacheFriendlyPrefix: true,
+		preTrimToolResultMaxChars: 2_000,
+		maxOverflowDropRetries: 3,
+		fallbackToSerializedTranscript: true,
+		summaryOutputReserveTokens: 4_000,
+		showStatus: true,
+		...overrides,
+	};
+}
+
+function userMsg(text: string, timestamp = 1000): UserLikeMessage {
+	return { role: "user", content: text, timestamp };
+}
+
+function assistantTextMsg(
+	text: string,
+	extra: Partial<AssistantLikeMessage> = {},
+): AssistantLikeMessage {
+	return {
+		role: "assistant",
+		content: [{ type: "text", text }],
+		stopReason: "stop",
+		timestamp: 1001,
+		...extra,
+	};
+}
+
+function toolResultMsg(
+	toolCallId: string,
+	toolName: string,
+	text: string,
+	timestamp = 1002,
+): ToolResultLikeMessage {
+	return {
+		role: "toolResult",
+		toolCallId,
+		toolName,
+		content: [{ type: "text", text }],
+		timestamp,
+	};
+}
+
+// ============================================================================
+// Prompt Constants
+// ============================================================================
+
+describe("prompt constants", () => {
+	it("defines structured Pi-grade summarization prompts prohibiting tool calls", () => {
+		assert.match(SERIALIZED_SYSTEM_PROMPT, /Do NOT continue/i);
+		assert.match(SERIALIZED_SYSTEM_PROMPT, /Do NOT call any tools/i);
+
+		for (const heading of [
+			"## Goal",
+			"## Constraints & Preferences",
+			"## Progress",
+			"### Done",
+			"### In Progress",
+			"### Blocked",
+			"## Key Decisions",
+			"## Next Steps",
+			"## Critical Context",
+		]) {
+			assert.ok(SUMMARIZATION_PROMPT.includes(heading), `SUMMARIZATION_PROMPT missing ${heading}`);
+			assert.ok(
+				UPDATE_SUMMARIZATION_PROMPT.includes(heading),
+				`UPDATE_SUMMARIZATION_PROMPT missing ${heading}`,
+			);
+		}
+
+		assert.match(SUMMARIZATION_PROMPT, /Do NOT call any tools/i);
+		assert.match(UPDATE_SUMMARIZATION_PROMPT, /Do NOT call any tools/i);
+		assert.match(UPDATE_SUMMARIZATION_PROMPT, /previous summary/i);
+	});
+});
+
+// ============================================================================
+// isContextOverflowErrorMessage
+// ============================================================================
+
+describe("isContextOverflowErrorMessage", () => {
+	it("detects overflow patterns across major providers", () => {
+		const overflowMessages = [
+			"This model's maximum context length is 128000 tokens. (context_length_exceeded)",
+			"prompt is too long: 210000 tokens > 200000 maximum",
+			"Your request exceeds the context window of this model.",
+			"The input token count exceeds the maximum number of tokens allowed (1048576).",
+			"Error 413: request_too_large",
+			"Too many tokens in request payload",
+			"Input is too long for requested model",
+			"Request exceeds the available context size of 32768",
+			"Please reduce the length of the messages and try again.",
+			"Model token limit exceeded for prompt",
+			"Message exceeds the maximum allowed length",
+		];
+
+		for (const msg of overflowMessages) {
+			assert.equal(isContextOverflowErrorMessage(msg), true, `Expected overflow match for: ${msg}`);
+		}
+	});
+
+	it("returns false for empty, unrelated, or rate-limit errors", () => {
+		const nonOverflowMessages: Array<string | undefined> = [
+			undefined,
+			"",
+			"   ",
+			"Invalid API key provided",
+			"Provider does not support tool_choice: none",
+			"Connection reset by peer",
+			"Rate limit exceeded: too many requests per minute (RPM)",
+			"Rate limit reached on tokens per minute (TPM): exceeds the maximum allowed",
+			"HTTP 503 Service Unavailable",
+		];
+
+		for (const msg of nonOverflowMessages) {
+			assert.equal(
+				isContextOverflowErrorMessage(msg),
+				false,
+				`Expected non-overflow for: ${String(msg)}`,
+			);
+		}
+	});
+});
+
+// ============================================================================
+// convertAgentMessagesToLlm
+// ============================================================================
+
+describe("convertAgentMessagesToLlm", () => {
+	it("drops system and excluded bashExecution messages and converts custom/summary roles to user", () => {
+		const messages: AgentLikeMessage[] = [
+			{ role: "system", content: "You are Pi." },
+			{
+				role: "bashExecution",
+				command: "ls -la",
+				output: "file1.ts",
+				exitCode: 0,
+				excludeFromContext: true,
+				timestamp: 100,
+			},
+			{
+				role: "bashExecution",
+				command: "npm test",
+				output: "3 passed",
+				exitCode: 0,
+				timestamp: 101,
+			},
+			{
+				role: "custom",
+				customType: "note",
+				content: "Custom context note",
+				display: true,
+				timestamp: 102,
+			},
+			{
+				role: "branchSummary",
+				summary: "Branch explored option A",
+				fromId: "entry-1",
+				timestamp: 103,
+			},
+			{
+				role: "compactionSummary",
+				summary: "## Goal\nShip compaction",
+				tokensBefore: 50_000,
+				timestamp: 104,
+			},
+		];
+
+		const converted = convertAgentMessagesToLlm(messages);
+		assert.equal(converted.length, 4);
+		assert.ok(converted.every((m) => m.role === "user"));
+		assert.match(String(converted[0].content), /npm test/);
+		assert.match(String(converted[0].content), /3 passed/);
+		assert.equal(converted[1].content, "Custom context note");
+		assert.match(String(converted[2].content), /Branch explored option A/);
+		assert.match(String(converted[3].content), /Ship compaction/);
+	});
+
+	it("preserves valid user/assistant/toolResult prefix faithfully for cache hits", () => {
+		const u1 = userMsg("Read src/types.ts", 1);
+		const a1: AssistantLikeMessage = {
+			role: "assistant",
+			content: [
+				{ type: "thinking", thinking: "Let me read the file." },
+				{ type: "text", text: "Reading src/types.ts." },
+				{ type: "toolCall", id: "call-1", name: "read", arguments: { path: "src/types.ts" } },
+			],
+			timestamp: 2,
+		};
+		const tr1 = toolResultMsg("call-1", "read", "export interface Foo {}", 3);
+		const a2 = assistantTextMsg("Done reading.", { timestamp: 4 });
+
+		const converted = convertAgentMessagesToLlm([u1, a1, tr1, a2]);
+		assert.equal(converted.length, 4);
+		// Same references preserved untouched
+		assert.equal(converted[0], u1);
+		assert.equal(converted[1], a1);
+		assert.equal(converted[2], tr1);
+		assert.equal(converted[3], a2);
+	});
+
+	it("strips incomplete trailing toolCalls and drops orphan toolResults", () => {
+		const messages: AgentLikeMessage[] = [
+			// Leading orphan toolResult -> must be dropped
+			toolResultMsg("orphan-0", "read", "stray output", 1),
+			userMsg("Start task", 2),
+			// Assistant with 2 tool calls, only 1 has a matching toolResult (+ 1 stray orphan)
+			{
+				role: "assistant",
+				content: [
+					{ type: "text", text: "Calling two tools" },
+					{ type: "toolCall", id: "call-1", name: "read", arguments: { path: "a.ts" } },
+					{ type: "toolCall", id: "call-2", name: "read", arguments: { path: "b.ts" } },
+				],
+				timestamp: 3,
+			},
+			toolResultMsg("call-1", "read", "contents of a.ts", 4),
+			toolResultMsg("unknown-id", "read", "bogus result", 5),
+			// Trailing assistant with ONLY an unmatched toolCall -> entire assistant dropped
+			{
+				role: "assistant",
+				content: [
+					{ type: "thinking", thinking: "Trying one more tool" },
+					{ type: "toolCall", id: "call-3", name: "edit", arguments: { path: "c.ts" } },
+				],
+				timestamp: 6,
+			},
+		];
+
+		const converted = convertAgentMessagesToLlm(messages);
+		assert.equal(converted.length, 3);
+		assert.equal(converted[0].role, "user");
+		assert.equal(converted[1].role, "assistant");
+		assert.equal(converted[2].role, "toolResult");
+
+		const assistantParts = (converted[1] as AssistantLikeMessage).content;
+		assert.equal(assistantParts.length, 2);
+		assert.equal(assistantParts[0].type, "text");
+		assert.equal(assistantParts[1].type, "toolCall");
+		assert.equal((assistantParts[1] as { id: string }).id, "call-1");
+		assert.equal((converted[2] as ToolResultLikeMessage).toolCallId, "call-1");
+	});
+});
+
+// ============================================================================
+// preTrimLargeToolResults
+// ============================================================================
+
+describe("preTrimLargeToolResults", () => {
+	it("returns original array with trimmedCount 0 when under budget or contextWindow <= 0", () => {
+		const msgs: LlmLikeMessage[] = [
+			userMsg("hello"),
+			toolResultMsg("c1", "read", "x".repeat(5000)),
+		];
+
+		const underBudget = preTrimLargeToolResults(msgs, 50_000, 4_000, 1_000, "sys");
+		assert.equal(underBudget.trimmedCount, 0);
+		assert.equal(underBudget.messages, msgs);
+
+		const invalidWindow = preTrimLargeToolResults(msgs, 0, 0, 100);
+		assert.equal(invalidWindow.trimmedCount, 0);
+		assert.equal(invalidWindow.messages, msgs);
+	});
+
+	it("trims oversized toolResults from newest to oldest until fitting budget", () => {
+		const oldLarge = toolResultMsg("c1", "read", "A".repeat(4_000), 1);
+		const small = toolResultMsg("c2", "read", "tiny", 2);
+		const newLarge = toolResultMsg("c3", "read", "B".repeat(4_000), 3);
+
+		const msgs: LlmLikeMessage[] = [
+			userMsg("start", 0),
+			oldLarge,
+			small,
+			newLarge,
+		];
+
+		// Total ~ 2020 tokens. Reserve 500, window 1800 -> budget = 1300 tokens.
+		// Trimming only newLarge (~1000 tokens saved) brings total to ~1035 <= 1300,
+		// so oldLarge (earlier cached prefix) should remain untouched!
+		const result = preTrimLargeToolResults(msgs, 1_800, 500, 1_000);
+		assert.equal(result.trimmedCount, 1);
+		assert.notEqual(result.messages, msgs);
+
+		// Oldest large result kept intact for prompt cache
+		assert.equal(result.messages[1], oldLarge);
+		// Small result untouched
+		assert.equal(result.messages[2], small);
+		// Newest large result replaced with placeholder
+		const replaced = result.messages[3] as ToolResultLikeMessage;
+		assert.equal(replaced.role, "toolResult");
+		assert.equal(replaced.toolCallId, "c3");
+		assert.deepEqual(replaced.content, [
+			{
+				type: "text",
+				text: "[Tool output omitted during compaction to fit context window]",
+			},
+		]);
+		// Original array not mutated
+		assert.equal((msgs[3] as ToolResultLikeMessage).content[0].text, "B".repeat(4_000));
+	});
+});
+
+// ============================================================================
+// dropOldestMessageGroup
+// ============================================================================
+
+describe("dropOldestMessageGroup", () => {
+	it("returns null for empty or single-element arrays", () => {
+		assert.equal(dropOldestMessageGroup([]), null);
+		assert.equal(dropOldestMessageGroup([userMsg("only")]), null);
+	});
+
+	it("drops an assistant toolCall message together with its matching toolResults", () => {
+		const a1: AssistantLikeMessage = {
+			role: "assistant",
+			content: [
+				{ type: "toolCall", id: "c1", name: "read", arguments: {} },
+				{ type: "toolCall", id: "c2", name: "read", arguments: {} },
+			],
+			timestamp: 1,
+		};
+		const tr1 = toolResultMsg("c1", "read", "r1", 2);
+		const tr2 = toolResultMsg("c2", "read", "r2", 3);
+		const u2 = userMsg("next question", 4);
+
+		const dropped = dropOldestMessageGroup([a1, tr1, tr2, u2]);
+		assert.ok(dropped !== null);
+		assert.equal(dropped.length, 1);
+		assert.equal(dropped[0], u2);
+	});
+
+	it("drops leading orphan toolResults and returns null if nothing remains", () => {
+		const a1: AssistantLikeMessage = {
+			role: "assistant",
+			content: [{ type: "toolCall", id: "c1", name: "read", arguments: {} }],
+			timestamp: 1,
+		};
+		const tr1 = toolResultMsg("c1", "read", "r1", 2);
+		assert.equal(dropOldestMessageGroup([a1, tr1]), null);
+
+		const u1 = userMsg("first", 1);
+		const orphan = toolResultMsg("stray", "read", "r", 2);
+		const u2 = userMsg("second", 3);
+		const dropped = dropOldestMessageGroup([u1, orphan, u2]);
+		assert.ok(dropped !== null);
+		assert.equal(dropped.length, 1);
+		assert.equal(dropped[0], u2);
+	});
+});
+
+// ============================================================================
+// serializeMessagesForFallback & extractAssistantText
+// ============================================================================
+
+describe("serializeMessagesForFallback", () => {
+	it("formats transcript, omits thinking blocks, and truncates long tool results", () => {
+		const messages: AgentLikeMessage[] = [
+			{ role: "system", content: "ignored system prompt" },
+			userMsg("Fix the bug in src/app.ts"),
+			{
+				role: "assistant",
+				content: [
+					{ type: "thinking", thinking: "SECRET_INTERNAL_THINKING" },
+					{ type: "text", text: "Let me inspect src/app.ts." },
+					{ type: "toolCall", id: "c1", name: "read", arguments: { path: "src/app.ts" } },
+				],
+				timestamp: 2,
+			},
+			toolResultMsg("c1", "read", "Z".repeat(50), 3),
+		];
+
+		const transcript = serializeMessagesForFallback(messages, 20);
+		assert.ok(!transcript.includes("ignored system prompt"));
+		assert.ok(!transcript.includes("SECRET_INTERNAL_THINKING"));
+		assert.ok(transcript.includes("[User]: Fix the bug in src/app.ts"));
+		assert.ok(transcript.includes("[Assistant]: Let me inspect src/app.ts."));
+		assert.ok(transcript.includes('[Assistant tool calls]: read({"path":"src/app.ts"})'));
+		assert.ok(transcript.includes(`[Tool result (read)]: ${"Z".repeat(20)}`));
+		assert.match(transcript, /truncated 30 chars/);
+	});
+});
+
+describe("extractAssistantText", () => {
+	it("joins text parts with newlines and ignores non-text parts", () => {
+		const msg: AssistantLikeMessage = {
+			role: "assistant",
+			content: [
+				{ type: "thinking", thinking: "ignored" },
+				{ type: "text", text: "  First line" },
+				{ type: "toolCall", id: "c1", name: "read", arguments: {} },
+				{ type: "text", text: "Second line  " },
+			],
+			timestamp: 1,
+		};
+		assert.equal(extractAssistantText(msg), "First line\nSecond line");
+	});
+});
+
+// ============================================================================
+// summarizeForCompaction Orchestrator
+// ============================================================================
+
+describe("summarizeForCompaction", () => {
+	it("preserves systemPrompt, tools, sessionId, sets toolChoice: none, and leaves cacheRetention undefined on same-prefix path", async () => {
+		const capturedRequests: SummaryModelRequest[] = [];
+		const activeMessages: AgentLikeMessage[] = [
+			userMsg("Implement feature X", 1),
+			assistantTextMsg("Working on feature X", { timestamp: 2 }),
+		];
+
+		const result = await summarizeForCompaction({
+			model: BASE_MODEL,
+			systemPrompt: "You are Pi coding agent.",
+			tools: BASE_TOOLS,
+			activeMessages,
+			messagesToSummarize: activeMessages,
+			sessionId: "sess-123",
+			thinkingLevel: "medium",
+			config: makeConfig(),
+			runModel: async (req) => {
+				capturedRequests.push(req);
+				return assistantTextMsg("## Goal\nImplement feature X", {
+					usage: {
+						input: 1200,
+						output: 150,
+						cacheRead: 1000,
+						cacheWrite: 0,
+						totalTokens: 1350,
+					},
+				});
+			},
+		});
+
+		assert.equal(capturedRequests.length, 1);
+		const req = capturedRequests[0];
+		assert.equal(req.systemPrompt, "You are Pi coding agent.");
+		assert.equal(req.tools, BASE_TOOLS);
+		assert.equal(req.sessionId, "sess-123");
+		assert.equal(req.toolChoice, "none");
+		assert.equal(req.cacheRetention, undefined);
+		assert.equal(req.reasoning, "medium");
+		assert.equal(req.messages.length, 3);
+		assert.equal(req.messages[2].role, "user");
+		assert.ok(String(req.messages[2].content).includes("## Goal"));
+
+		assert.equal(result.strategy, "same_prefix_cache_friendly");
+		assert.equal(result.summary, "## Goal\nImplement feature X");
+		assert.equal(result.preTrimmedToolResults, 0);
+		assert.equal(result.droppedOldestGroups, 0);
+		assert.equal(result.cacheReadTokens, 1000);
+		assert.equal(result.usage?.totalTokens, 1350);
+	});
+
+	it("pre-trims oversized toolResults when approaching context window", async () => {
+		const capturedRequests: SummaryModelRequest[] = [];
+		const smallModel: ModelLike = {
+			provider: "openai",
+			id: "gpt-small",
+			contextWindow: 1_500,
+		};
+
+		const activeMessages: AgentLikeMessage[] = [
+			userMsg("Inspect huge log", 1),
+			{
+				role: "assistant",
+				content: [{ type: "toolCall", id: "c1", name: "read", arguments: { path: "app.log" } }],
+				timestamp: 2,
+			},
+			toolResultMsg("c1", "read", "L".repeat(8_000), 3),
+		];
+
+		const result = await summarizeForCompaction({
+			model: smallModel,
+			systemPrompt: "sys",
+			tools: BASE_TOOLS,
+			activeMessages,
+			messagesToSummarize: activeMessages,
+			config: makeConfig({
+				summaryOutputReserveTokens: 300,
+				preTrimToolResultMaxChars: 500,
+			}),
+			runModel: async (req) => {
+				capturedRequests.push(req);
+				return assistantTextMsg("## Goal\nInspect huge log");
+			},
+		});
+
+		assert.equal(result.strategy, "same_prefix_cache_friendly");
+		assert.equal(result.preTrimmedToolResults, 1);
+		assert.equal(capturedRequests.length, 1);
+		const sentToolResult = capturedRequests[0].messages[2] as ToolResultLikeMessage;
+		assert.equal(
+			sentToolResult.content[0].text,
+			"[Tool output omitted during compaction to fit context window]",
+		);
+	});
+
+	it("retries on context overflow by dropping oldest message groups while keeping toolCall/toolResult protocol intact", async () => {
+		const attempts: LlmLikeMessage[][] = [];
+
+		const activeMessages: AgentLikeMessage[] = [
+			userMsg("Turn 1 request", 1),
+			{
+				role: "assistant",
+				content: [{ type: "toolCall", id: "tc-1", name: "read", arguments: { path: "a.ts" } }],
+				timestamp: 2,
+			},
+			toolResultMsg("tc-1", "read", "contents of a.ts", 3),
+			userMsg("Turn 2 request", 4),
+			assistantTextMsg("Turn 2 response", { timestamp: 5 }),
+		];
+
+		let callCount = 0;
+		const result = await summarizeForCompaction({
+			model: BASE_MODEL,
+			systemPrompt: "sys",
+			tools: BASE_TOOLS,
+			activeMessages,
+			messagesToSummarize: activeMessages,
+			config: makeConfig({ maxOverflowDropRetries: 3 }),
+			runModel: async (req) => {
+				attempts.push(req.messages);
+				callCount++;
+				// Verify no attempt ever starts with an orphan toolResult
+				assert.notEqual(req.messages[0].role, "toolResult");
+
+				if (callCount <= 2) {
+					return {
+						role: "assistant",
+						content: [],
+						stopReason: "error",
+						errorMessage: "context_length_exceeded: prompt is too long",
+						timestamp: Date.now(),
+					};
+				}
+				return assistantTextMsg("## Goal\nRecovered after dropping oldest groups");
+			},
+		});
+
+		assert.equal(callCount, 3);
+		assert.equal(result.strategy, "same_prefix_cache_friendly");
+		assert.equal(result.droppedOldestGroups, 2);
+
+		// Attempt 1: 5 active + 1 instruction = 6
+		assert.equal(attempts[0].length, 6);
+		// Attempt 2: dropped user1 -> starts with assistant(tc-1), toolResult(tc-1), user2, assistant2 + instruction = 5
+		assert.equal(attempts[1].length, 5);
+		assert.equal(attempts[1][0].role, "assistant");
+		// Attempt 3: dropped assistant(tc-1) AND toolResult(tc-1) together -> starts with user2, assistant2 + instruction = 3
+		assert.equal(attempts[2].length, 3);
+		assert.equal(attempts[2][0].role, "user");
+		assert.equal(attempts[2][0].content, "Turn 2 request");
+	});
+
+	it("rejects stopReason: length and empty summaries", async () => {
+		const activeMessages: AgentLikeMessage[] = [userMsg("Hello")];
+
+		// Truncated summary with fallback disabled -> rejects
+		await assert.rejects(
+			() =>
+				summarizeForCompaction({
+					model: BASE_MODEL,
+					activeMessages,
+					messagesToSummarize: activeMessages,
+					config: makeConfig({ fallbackToSerializedTranscript: false }),
+					runModel: async () =>
+						assistantTextMsg("## Goal\nTruncated...", { stopReason: "length" }),
+				}),
+			/truncated|length/i,
+		);
+
+		// Empty summary with fallback disabled -> rejects
+		await assert.rejects(
+			() =>
+				summarizeForCompaction({
+					model: BASE_MODEL,
+					activeMessages,
+					messagesToSummarize: activeMessages,
+					config: makeConfig({ fallbackToSerializedTranscript: false }),
+					runModel: async () => assistantTextMsg("   ", { stopReason: "stop" }),
+				}),
+			/empty/i,
+		);
+
+		// Truncated summary even on fallback -> rejects (never persists incomplete summary)
+		await assert.rejects(
+			() =>
+				summarizeForCompaction({
+					model: BASE_MODEL,
+					activeMessages,
+					messagesToSummarize: activeMessages,
+					config: makeConfig({ fallbackToSerializedTranscript: true }),
+					runModel: async () =>
+						assistantTextMsg("## Goal\nStill truncated", { stopReason: "length" }),
+				}),
+			/truncated|length/i,
+		);
+	});
+
+	it("respects AbortSignal and never falls back on abort", async () => {
+		const activeMessages: AgentLikeMessage[] = [userMsg("Hello")];
+
+		// 1. Pre-aborted signal -> never calls runModel
+		const preAborted = new AbortController();
+		preAborted.abort();
+		let calls = 0;
+		await assert.rejects(
+			() =>
+				summarizeForCompaction({
+					model: BASE_MODEL,
+					activeMessages,
+					messagesToSummarize: activeMessages,
+					config: makeConfig({ fallbackToSerializedTranscript: true }),
+					signal: preAborted.signal,
+					runModel: async () => {
+						calls++;
+						return assistantTextMsg("should not run");
+					},
+				}),
+			(err: unknown) => err instanceof Error && err.name === "AbortError",
+		);
+		assert.equal(calls, 0);
+
+		// 2. stopReason: "aborted" -> throws AbortError immediately without fallback
+		let abortedCalls = 0;
+		await assert.rejects(
+			() =>
+				summarizeForCompaction({
+					model: BASE_MODEL,
+					activeMessages,
+					messagesToSummarize: activeMessages,
+					config: makeConfig({ fallbackToSerializedTranscript: true }),
+					runModel: async () => {
+						abortedCalls++;
+						return {
+							role: "assistant",
+							content: [],
+							stopReason: "aborted",
+							timestamp: Date.now(),
+						};
+					},
+				}),
+			(err: unknown) => err instanceof Error && err.name === "AbortError",
+		);
+		assert.equal(abortedCalls, 1);
+
+		// 3. Signal aborts while runModel is executing -> throws AbortError without fallback
+		const midController = new AbortController();
+		let midCalls = 0;
+		await assert.rejects(
+			() =>
+				summarizeForCompaction({
+					model: BASE_MODEL,
+					activeMessages,
+					messagesToSummarize: activeMessages,
+					config: makeConfig({ fallbackToSerializedTranscript: true }),
+					signal: midController.signal,
+					runModel: async () => {
+						midCalls++;
+						midController.abort();
+						throw new Error("Request cancelled by user");
+					},
+				}),
+			(err: unknown) => err instanceof Error && err.name === "AbortError",
+		);
+		assert.equal(midCalls, 1);
+	});
+
+	it("falls back to serialized_fallback when provider rejects same-prefix request", async () => {
+		const requests: SummaryModelRequest[] = [];
+		const activeMessages: AgentLikeMessage[] = [
+			userMsg("Old message", 1),
+			assistantTextMsg("Old reply", { timestamp: 2 }),
+			userMsg("Recent message", 3),
+		];
+		const messagesToSummarize: AgentLikeMessage[] = [
+			userMsg("Old message", 1),
+			assistantTextMsg("Old reply", { timestamp: 2 }),
+		];
+
+		let attempt = 0;
+		const result = await summarizeForCompaction({
+			model: BASE_MODEL,
+			systemPrompt: "Original system prompt",
+			tools: BASE_TOOLS,
+			activeMessages,
+			messagesToSummarize,
+			sessionId: "sess-fallback",
+			config: makeConfig({ fallbackToSerializedTranscript: true }),
+			runModel: async (req) => {
+				requests.push(req);
+				attempt++;
+				if (attempt === 1) {
+					return {
+						role: "assistant",
+						content: [],
+						stopReason: "error",
+						errorMessage: "Provider rejected tool_choice: none with tools array",
+						timestamp: Date.now(),
+					};
+				}
+				return assistantTextMsg("## Goal\nFallback summary succeeded");
+			},
+		});
+
+		assert.equal(requests.length, 2);
+		assert.equal(result.strategy, "serialized_fallback");
+		assert.equal(result.summary, "## Goal\nFallback summary succeeded");
+
+		const fallbackReq = requests[1];
+		assert.equal(fallbackReq.systemPrompt, SERIALIZED_SYSTEM_PROMPT);
+		assert.equal(fallbackReq.tools, undefined);
+		assert.equal(fallbackReq.toolChoice, "none");
+		assert.equal(fallbackReq.cacheRetention, "none");
+		assert.equal(fallbackReq.messages.length, 1);
+		const promptText = String(fallbackReq.messages[0].content);
+		assert.ok(promptText.includes("[User]: Old message"));
+		assert.ok(promptText.includes("[Assistant]: Old reply"));
+		assert.ok(!promptText.includes("Recent message"));
+	});
+
+	it("uses UPDATE_SUMMARIZATION_PROMPT with previousSummary and customInstructions in both primary and fallback paths", async () => {
+		const primaryRequests: SummaryModelRequest[] = [];
+		const messages: AgentLikeMessage[] = [userMsg("Finished step 2")];
+
+		// 1. Primary path
+		await summarizeForCompaction({
+			model: BASE_MODEL,
+			systemPrompt: "sys",
+			activeMessages: messages,
+			messagesToSummarize: messages,
+			previousSummary: "## Goal\nBuild summarizer\n### In Progress\n- Step 2",
+			customInstructions: "Highlight exact test file paths.",
+			config: makeConfig({ cacheFriendlyPrefix: true }),
+			runModel: async (req) => {
+				primaryRequests.push(req);
+				return assistantTextMsg("## Goal\nUpdated summary");
+			},
+		});
+
+		const primaryInstruction = String(
+			primaryRequests[0].messages[primaryRequests[0].messages.length - 1].content,
+		);
+		assert.ok(primaryInstruction.includes("<previous-summary>"));
+		assert.ok(primaryInstruction.includes("Build summarizer"));
+		assert.ok(primaryInstruction.includes(UPDATE_SUMMARIZATION_PROMPT));
+		assert.ok(primaryInstruction.includes("Highlight exact test file paths."));
+
+		// 2. Direct serialized fallback path (cacheFriendlyPrefix: false)
+		const fallbackRequests: SummaryModelRequest[] = [];
+		const fallbackResult = await summarizeForCompaction({
+			model: BASE_MODEL,
+			systemPrompt: "sys",
+			activeMessages: messages,
+			messagesToSummarize: [], // falls back to activeMessages when empty
+			previousSummary: "## Goal\nBuild summarizer",
+			customInstructions: "Keep API names intact.",
+			config: makeConfig({ cacheFriendlyPrefix: false }),
+			runModel: async (req) => {
+				fallbackRequests.push(req);
+				return assistantTextMsg("## Goal\nUpdated fallback summary");
+			},
+		});
+
+		assert.equal(fallbackResult.strategy, "serialized_fallback");
+		assert.equal(fallbackRequests.length, 1);
+		const fallbackText = String(fallbackRequests[0].messages[0].content);
+		assert.ok(fallbackText.includes("<previous-summary>\n## Goal\nBuild summarizer\n</previous-summary>"));
+		assert.ok(fallbackText.includes("[User]: Finished step 2"));
+		assert.ok(fallbackText.includes(UPDATE_SUMMARIZATION_PROMPT));
+		assert.ok(fallbackText.includes("Keep API names intact."));
+	});
+});

@@ -1,0 +1,254 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+
+import { DEFAULT_CODEX_COMPACT_CONFIG, resolveModelCompactConfig, validateConfig } from "../src/config.ts";
+import {
+	RETAINED_USER_GOALS_CLOSE,
+	RETAINED_USER_GOALS_OPEN,
+	buildHybridRetentionPlan,
+	buildSimpleProjection,
+	extractFileOperations,
+	extractRetainedUserGoals,
+	formatCompactionSummary,
+	isValidCutPointMessage,
+} from "../src/history-retention.ts";
+import type {
+	AgentLikeMessage,
+	ProjectedEntryLike,
+	ResolvedModelCompactConfig,
+	SessionEntryLike,
+} from "../src/types.ts";
+
+function makeConfig(overrides: Partial<ResolvedModelCompactConfig> = {}): ResolvedModelCompactConfig {
+	const { config } = validateConfig(DEFAULT_CODEX_COMPACT_CONFIG);
+	return { ...resolveModelCompactConfig(config), ...overrides };
+}
+
+function makeEntry(
+	id: string,
+	type: string,
+	extra: Partial<SessionEntryLike> = {},
+): SessionEntryLike {
+	return {
+		id,
+		type,
+		parentId: null,
+		timestamp: "2026-01-01T00:00:00.000Z",
+		...extra,
+	};
+}
+
+function makeMessageEntry(id: string, message: AgentLikeMessage): SessionEntryLike {
+	return makeEntry(id, "message", { message });
+}
+
+test("isValidCutPointMessage accepts valid roles and rejects toolResult/system/compactionSummary", () => {
+	assert.equal(isValidCutPointMessage({ role: "user", content: "hi", timestamp: 1 }), true);
+	assert.equal(isValidCutPointMessage({ role: "assistant", content: [], timestamp: 1 }), true);
+	assert.equal(
+		isValidCutPointMessage({ role: "bashExecution", command: "ls", output: "", timestamp: 1 }),
+		true,
+	);
+	assert.equal(
+		isValidCutPointMessage({ role: "custom", customType: "x", content: "y", display: true, timestamp: 1 }),
+		true,
+	);
+	assert.equal(
+		isValidCutPointMessage({ role: "branchSummary", summary: "s", fromId: null, timestamp: 1 }),
+		true,
+	);
+
+	assert.equal(
+		isValidCutPointMessage({
+			role: "toolResult",
+			toolCallId: "tc1",
+			toolName: "read",
+			content: [],
+			timestamp: 1,
+		}),
+		false,
+	);
+	assert.equal(isValidCutPointMessage({ role: "system", content: "sys" }), false);
+	assert.equal(
+		isValidCutPointMessage({ role: "compactionSummary", summary: "s", tokensBefore: 10, timestamp: 1 }),
+		false,
+	);
+});
+
+test("buildSimpleProjection handles compaction, kept system omission, context_edit, custom_message, and branch_summary", () => {
+	const entries: SessionEntryLike[] = [
+		makeMessageEntry("u0", { role: "user", content: "old", timestamp: 1 }),
+		makeMessageEntry("sys_kept", { role: "system", content: "old system" }),
+		makeMessageEntry("u1", { role: "user", content: "kept user", timestamp: 2 }),
+		makeMessageEntry("a1", { role: "assistant", content: [{ type: "text", text: "kept asst" }], timestamp: 3 }),
+		makeEntry("c1", "compaction", {
+			summary: "previous summary",
+			firstKeptEntryId: "sys_kept",
+			tokensBefore: 5000,
+		}),
+		makeEntry("cm1", "custom_message", {
+			customType: "note",
+			content: "custom note",
+			display: true,
+		}),
+		makeEntry("bs1", "branch_summary", {
+			summary: "branch summary",
+			fromId: "b0",
+		}),
+		makeEntry("edit1", "context_edit", {
+			targetId: "u1",
+			replacement: { content: "edited kept user" },
+		}),
+		makeEntry("edit2", "context_edit", {
+			targetId: "a1",
+			replacement: null,
+		}),
+	];
+
+	const projected = buildSimpleProjection(entries);
+	// u0 excluded (before firstKeptEntryId), sys_kept excluded (system inside kept range)
+	const ids = projected.map((p) => p.sourceEntry.id);
+	assert.deepEqual(ids, ["c1", "u1", "a1", "cm1", "bs1", "edit1", "edit2"]);
+
+	assert.equal(projected[0].messages[0].role, "compactionSummary");
+	assert.equal((projected[1].messages[0] as { content: unknown }).content, "edited kept user");
+	assert.equal(projected[2].messages.length, 0); // removed by edit2
+	assert.equal(projected[3].messages[0].role, "custom");
+	assert.equal(projected[4].messages[0].role, "branchSummary");
+	assert.equal(projected[5].messages.length, 0);
+	assert.equal(projected[6].messages.length, 0);
+});
+
+test("extractFileOperations carries forward previousDetails and classifies read vs modified files", () => {
+	const compacted: ProjectedEntryLike[] = [
+		{
+			sourceEntry: makeEntry("a1", "message"),
+			messages: [
+				{
+					role: "assistant",
+					timestamp: 1,
+					content: [
+						{ type: "toolCall", id: "1", name: "read", arguments: { path: "src/a.ts" } },
+						{ type: "toolCall", id: "2", name: "grep", arguments: { file_path: "src/b.ts" } },
+						{ type: "toolCall", id: "3", name: "write", arguments: { filePath: "src/c.ts" } },
+						{ type: "toolCall", id: "4", name: "edit", arguments: { path: "src/a.ts" } },
+					],
+				},
+			],
+		},
+	];
+
+	const ops = extractFileOperations(compacted, {
+		readFiles: ["README.md", "src/c.ts"],
+		modifiedFiles: ["package.json"],
+	});
+
+	assert.deepEqual(ops.modifiedFiles, ["package.json", "src/a.ts", "src/c.ts"]);
+	assert.deepEqual(ops.readFiles, ["README.md", "src/b.ts"]);
+});
+
+test("extractRetainedUserGoals selects newest-first within budget, truncates cleanly, and returns chronological order", () => {
+	const makeUserProj = (id: string, text: string, timestamp: number): ProjectedEntryLike => ({
+		sourceEntry: makeEntry(id, "message"),
+		messages: [{ role: "user", content: text, timestamp }],
+	});
+
+	assert.deepEqual(extractRetainedUserGoals([makeUserProj("u1", "hello", 1)], 0), []);
+
+	// 160 chars = 40 tokens
+	const longGoal = "A".repeat(160);
+	const recentGoal = "B".repeat(40); // 10 tokens
+	const entries: ProjectedEntryLike[] = [
+		makeUserProj("u1", longGoal, 1),
+		makeUserProj("u2", "<compaction-summary>skip me</compaction-summary>", 2),
+		makeUserProj("u3", "   ", 3),
+		makeUserProj("u4", recentGoal, 4),
+	];
+
+	// Budget 45 tokens: u4 takes 10 tokens, remaining 35 >= 32 -> u1 gets truncated!
+	const goals = extractRetainedUserGoals(entries, 45);
+	assert.equal(goals.length, 2);
+	assert.equal(goals[0].entryId, "u1");
+	assert.equal(goals[0].truncated, true);
+	assert.ok(goals[0].text.endsWith("\n...[truncated]"));
+	assert.equal(goals[1].entryId, "u4");
+	assert.equal(goals[1].truncated, false);
+	assert.equal(goals[1].text, recentGoal);
+});
+
+test("buildHybridRetentionPlan never cuts at toolResult, detects split turns, and supports retain-none", () => {
+	const u1 = makeMessageEntry("u1", { role: "user", content: "X".repeat(400), timestamp: 1 });
+	const a1 = makeMessageEntry("a1", {
+		role: "assistant",
+		content: [{ type: "toolCall", id: "t1", name: "read", arguments: { path: "src/x.ts" } }],
+		timestamp: 2,
+	});
+	const tr1 = makeMessageEntry("tr1", {
+		role: "toolResult",
+		toolCallId: "t1",
+		toolName: "read",
+		content: [{ type: "text", text: "Y".repeat(400) }],
+		timestamp: 3,
+	});
+	const a2 = makeMessageEntry("a2", {
+		role: "assistant",
+		content: [{ type: "text", text: "Z".repeat(80) }],
+		timestamp: 4,
+	});
+
+	const branchEntries = [u1, a1, tr1, a2];
+	const projected = buildSimpleProjection(branchEntries);
+
+	// Budget 122 tokens: a2 (20 tokens) + tr1 (100 tokens) = 120 <= 122, a1 (6 tokens) pushes over -> boundary at tr1,
+	// which is invalid cut point, so cut advances to a2 (split turn!).
+	const plan = buildHybridRetentionPlan(
+		projected,
+		branchEntries,
+		makeConfig({ keepRecentTokens: 122, retainedUserMessagesMaxTokens: 500 }),
+	);
+	assert.ok(plan);
+	assert.equal(plan.firstKeptEntryId, "a2");
+	assert.equal(plan.isSplitTurn, true);
+	assert.equal(plan.compactedEntries.length, 3);
+	assert.equal(plan.keptEntries.length, 1);
+	assert.deepEqual(plan.fileOps.readFiles, ["src/x.ts"]);
+	assert.equal(plan.retainedUserGoals.length, 1);
+
+	// Retain-none via override
+	const retainNone = buildHybridRetentionPlan(projected, branchEntries, makeConfig(), {
+		keepRecentTokensOverride: 0,
+	});
+	assert.ok(retainNone);
+	assert.equal(retainNone.firstKeptEntryId, null);
+	assert.equal(retainNone.firstKeptIndex, projected.length);
+	assert.equal(retainNone.keptEntries.length, 0);
+
+	// Ends with compaction -> null
+	const endedWithCompaction = [
+		...branchEntries,
+		makeEntry("c_end", "compaction", { summary: "done", firstKeptEntryId: "a2" }),
+	];
+	assert.equal(
+		buildHybridRetentionPlan(buildSimpleProjection(endedWithCompaction), endedWithCompaction, makeConfig()),
+		null,
+	);
+});
+
+test("formatCompactionSummary appends retained goals and file blocks without duplication", () => {
+	const formatted = formatCompactionSummary("  Summary body  ", {
+		retainedUserGoals: [{ entryId: "u1", timestamp: 1, text: "Fix bug", truncated: false }],
+		fileOps: { readFiles: ["a.ts"], modifiedFiles: ["b.ts"] },
+	});
+
+	assert.ok(formatted.startsWith("Summary body"));
+	assert.ok(formatted.includes(`${RETAINED_USER_GOALS_OPEN}\n- Fix bug\n${RETAINED_USER_GOALS_CLOSE}`));
+	assert.ok(formatted.includes("<read-files>\na.ts\n</read-files>"));
+	assert.ok(formatted.includes("<modified-files>\nb.ts\n</modified-files>"));
+
+	// Idempotent if blocks already exist
+	const secondPass = formatCompactionSummary(formatted, {
+		retainedUserGoals: [{ entryId: "u1", timestamp: 1, text: "Fix bug", truncated: false }],
+		fileOps: { readFiles: ["a.ts"], modifiedFiles: ["b.ts"] },
+	});
+	assert.equal(secondPass, formatted);
+});

@@ -1,0 +1,566 @@
+import type {
+	AgentLikeMessage,
+	AssistantLikeMessage,
+	ContentPart,
+	ContextWindowStatus,
+	ModelSnapshot,
+	PrefillBaselineSource,
+	ProjectedEntryLike,
+	ResolvedModelCompactConfig,
+	SessionEntryLike,
+	TokenUsage,
+	TriggerDecision,
+	TriggerEvaluationInput,
+	WindowState,
+} from "./types.ts";
+
+export const WINDOW_STATE_CUSTOM_TYPE = "codex-compact-window";
+
+const ESTIMATED_IMAGE_CHARS = 4800;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function nonNegativeFinite(value: unknown): number | null {
+	if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+		return null;
+	}
+	return value;
+}
+
+function positiveOrZero(value: unknown): number {
+	return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+function cloneModelSnapshot(model: ModelSnapshot): ModelSnapshot {
+	return {
+		provider: model.provider,
+		id: model.id,
+		contextWindow: model.contextWindow,
+	};
+}
+
+function parseModelSnapshot(value: unknown): ModelSnapshot | null {
+	if (!isRecord(value)) return null;
+	if (
+		typeof value.provider !== "string" ||
+		value.provider.length === 0 ||
+		typeof value.id !== "string" ||
+		value.id.length === 0 ||
+		typeof value.contextWindow !== "number" ||
+		!Number.isFinite(value.contextWindow) ||
+		value.contextWindow < 0
+	) {
+		return null;
+	}
+	return {
+		provider: value.provider,
+		id: value.id,
+		contextWindow: value.contextWindow,
+	};
+}
+
+function parsePrefillBaselineSource(value: unknown): PrefillBaselineSource | null {
+	if (value === "server" || value === "estimated") {
+		return value;
+	}
+	return null;
+}
+
+export function formatModelKey(model: Pick<ModelSnapshot, "provider" | "id">): string {
+	return `${model.provider}/${model.id}`;
+}
+
+export function createInitialWindowState(model?: ModelSnapshot | null): WindowState {
+	return {
+		windowNumber: 0,
+		prefillBaselineTokens: null,
+		prefillBaselineSource: null,
+		lastModel: model ? cloneModelSnapshot(model) : null,
+		lastCompactionLeafId: null,
+		lastCompactionAt: null,
+	};
+}
+
+export function restoreWindowStateFromEntries(
+	entries: readonly SessionEntryLike[],
+	currentModel?: ModelSnapshot | null,
+): WindowState {
+	let state = createInitialWindowState(null);
+
+	for (const entry of entries) {
+		if (entry.type === "custom" && entry.customType === WINDOW_STATE_CUSTOM_TYPE && isRecord(entry.data)) {
+			const data = entry.data;
+			const windowNumber = nonNegativeFinite(data.windowNumber);
+			const prefillBaselineTokens =
+				data.prefillBaselineTokens === null ? null : nonNegativeFinite(data.prefillBaselineTokens);
+			const hasValidBaselineField =
+				data.prefillBaselineTokens === null || prefillBaselineTokens !== null;
+			const parsedSource =
+				data.prefillBaselineSource === null
+					? null
+					: parsePrefillBaselineSource(data.prefillBaselineSource);
+			const hasValidSourceField =
+				data.prefillBaselineSource === null || parsedSource !== null;
+			const parsedLastModel =
+				data.lastModel === null ? null : parseModelSnapshot(data.lastModel);
+			const hasValidLastModelField =
+				data.lastModel === null || parsedLastModel !== null;
+			const lastCompactionLeafId =
+				data.lastCompactionLeafId === null
+					? null
+					: typeof data.lastCompactionLeafId === "string"
+						? data.lastCompactionLeafId
+						: state.lastCompactionLeafId;
+			const lastCompactionAt =
+				data.lastCompactionAt === null
+					? null
+					: typeof data.lastCompactionAt === "number" && Number.isFinite(data.lastCompactionAt)
+						? data.lastCompactionAt
+						: state.lastCompactionAt;
+
+			const nextBaseline = hasValidBaselineField ? prefillBaselineTokens : state.prefillBaselineTokens;
+			const nextSource =
+				nextBaseline === null
+					? null
+					: hasValidSourceField
+						? parsedSource
+						: state.prefillBaselineSource;
+
+			state = {
+				windowNumber: windowNumber !== null ? Math.floor(windowNumber) : state.windowNumber,
+				prefillBaselineTokens: nextBaseline !== null ? Math.floor(nextBaseline) : null,
+				prefillBaselineSource: nextSource,
+				lastModel: hasValidLastModelField ? parsedLastModel : state.lastModel,
+				lastCompactionLeafId,
+				lastCompactionAt,
+			};
+		} else if (entry.type === "compaction") {
+			const detailsWindow = isRecord(entry.details)
+				? nonNegativeFinite(entry.details.windowNumber)
+				: null;
+			const nextWindowNumber =
+				detailsWindow !== null
+					? Math.max(state.windowNumber, Math.floor(detailsWindow))
+					: state.windowNumber + 1;
+			const parsedTimestamp =
+				typeof entry.timestamp === "string" ? Date.parse(entry.timestamp) : Number.NaN;
+
+			state = {
+				...state,
+				windowNumber: nextWindowNumber,
+				prefillBaselineTokens: null,
+				prefillBaselineSource: null,
+				lastCompactionLeafId: entry.id,
+				lastCompactionAt: Number.isFinite(parsedTimestamp)
+					? parsedTimestamp
+					: state.lastCompactionAt,
+			};
+		}
+	}
+
+	if (currentModel && state.lastModel === null) {
+		state = {
+			...state,
+			lastModel: cloneModelSnapshot(currentModel),
+		};
+	}
+
+	return state;
+}
+
+export function calculateUsageTotalTokens(usage: TokenUsage | undefined): number {
+	if (!usage) return 0;
+	const total = positiveOrZero(usage.totalTokens);
+	if (total > 0) return total;
+	return (
+		positiveOrZero(usage.input) +
+		positiveOrZero(usage.output) +
+		positiveOrZero(usage.cacheRead) +
+		positiveOrZero(usage.cacheWrite)
+	);
+}
+
+export function calculateUsageInputTokens(usage: TokenUsage | undefined): number {
+	if (!usage) return 0;
+	const inputSum =
+		positiveOrZero(usage.input) +
+		positiveOrZero(usage.cacheRead) +
+		positiveOrZero(usage.cacheWrite);
+	if (inputSum > 0) return inputSum;
+	return positiveOrZero(usage.totalTokens);
+}
+
+function safeJsonLength(value: unknown): number {
+	if (value === undefined) return 0;
+	try {
+		const serialized = JSON.stringify(value);
+		return serialized ? serialized.length : 0;
+	} catch {
+		return 0;
+	}
+}
+
+function estimateContentChars(content: string | readonly ContentPart[] | undefined): number {
+	if (typeof content === "string") {
+		return content.length;
+	}
+	if (!Array.isArray(content)) {
+		return 0;
+	}
+
+	let chars = 0;
+	for (const part of content) {
+		if (!isRecord(part)) continue;
+		if (part.type === "text" && typeof part.text === "string") {
+			chars += part.text.length;
+		} else if (part.type === "thinking" && typeof part.thinking === "string") {
+			chars += part.thinking.length;
+		} else if (part.type === "toolCall") {
+			const nameLen = typeof part.name === "string" ? part.name.length : 0;
+			const argsLen = safeJsonLength(part.arguments ?? {});
+			chars += nameLen + argsLen;
+		} else if (part.type === "image") {
+			chars += ESTIMATED_IMAGE_CHARS;
+		} else if (typeof part.text === "string") {
+			chars += part.text.length;
+		}
+	}
+	return chars;
+}
+
+export function estimateMessageTokens(message: AgentLikeMessage): number {
+	let chars = 0;
+
+	switch (message.role) {
+		case "system": {
+			chars = estimateContentChars(message.content);
+			if (isRecord(message.sections)) {
+				for (const section of Object.values(message.sections)) {
+					if (typeof section === "string") {
+						chars += section.length;
+					}
+				}
+			}
+			if (message.toolsAdded !== undefined) {
+				chars += safeJsonLength(message.toolsAdded);
+			}
+			return Math.ceil(chars / 4);
+		}
+		case "user":
+		case "assistant":
+		case "toolResult":
+		case "custom": {
+			chars = estimateContentChars(message.content);
+			return Math.ceil(chars / 4);
+		}
+		case "bashExecution": {
+			if (message.excludeFromContext === true) {
+				return 0;
+			}
+			const commandLen = typeof message.command === "string" ? message.command.length : 0;
+			const outputLen = typeof message.output === "string" ? message.output.length : 0;
+			chars = commandLen + outputLen;
+			return Math.ceil(chars / 4);
+		}
+		case "branchSummary":
+		case "compactionSummary": {
+			chars = typeof message.summary === "string" ? message.summary.length : 0;
+			return Math.ceil(chars / 4);
+		}
+		default:
+			return 0;
+	}
+}
+
+export function estimateMessagesTokens(messages: readonly AgentLikeMessage[]): number {
+	let total = 0;
+	for (const message of messages) {
+		total += estimateMessageTokens(message);
+	}
+	return total;
+}
+
+function getValidAssistantUsageTokens(message: AgentLikeMessage): number {
+	if (message.role !== "assistant") return 0;
+	const assistant = message as AssistantLikeMessage;
+	if (assistant.stopReason === "aborted" || assistant.stopReason === "error") {
+		return 0;
+	}
+	return calculateUsageTotalTokens(assistant.usage);
+}
+
+function estimateFallbackProjectedTokens(projectedEntries: readonly ProjectedEntryLike[]): number {
+	let latestSystemMessage: AgentLikeMessage | null = null;
+	let nonSystemTokens = 0;
+
+	for (const entry of projectedEntries) {
+		for (const message of entry.messages) {
+			if (message.role === "system") {
+				latestSystemMessage = message;
+			} else {
+				nonSystemTokens += estimateMessageTokens(message);
+			}
+		}
+	}
+
+	const systemTokens = latestSystemMessage ? estimateMessageTokens(latestSystemMessage) : 0;
+	return systemTokens + nonSystemTokens;
+}
+
+export function estimateActiveContextTokens(
+	projectedEntries: readonly ProjectedEntryLike[],
+	branchEntries?: readonly SessionEntryLike[],
+): number {
+	if (projectedEntries.length === 0) {
+		return 0;
+	}
+
+	let usageEntryIdx = -1;
+	let usageMsgIdx = -1;
+	let usageTokens = 0;
+
+	for (let entryIdx = projectedEntries.length - 1; entryIdx >= 0; entryIdx--) {
+		const messages = projectedEntries[entryIdx].messages;
+		for (let msgIdx = messages.length - 1; msgIdx >= 0; msgIdx--) {
+			const tokens = getValidAssistantUsageTokens(messages[msgIdx]);
+			if (tokens > 0) {
+				usageEntryIdx = entryIdx;
+				usageMsgIdx = msgIdx;
+				usageTokens = tokens;
+				break;
+			}
+		}
+		if (usageEntryIdx >= 0) break;
+	}
+
+	if (usageEntryIdx >= 0) {
+		let usageValid = true;
+		if (branchEntries !== undefined) {
+			const usageSourceId = projectedEntries[usageEntryIdx].sourceEntry.id;
+			const branchUsageIdx = branchEntries.findIndex((entry) => entry.id === usageSourceId);
+			let latestInvalidatingIdx = -1;
+			for (let i = branchEntries.length - 1; i >= 0; i--) {
+				const type = branchEntries[i].type;
+				if (type === "compaction" || type === "context_edit") {
+					latestInvalidatingIdx = i;
+					break;
+				}
+			}
+			usageValid = branchUsageIdx > latestInvalidatingIdx;
+		}
+
+		if (usageValid) {
+			let trailingTokens = 0;
+			const firstEntryMsgs = projectedEntries[usageEntryIdx].messages;
+			for (let msgIdx = usageMsgIdx + 1; msgIdx < firstEntryMsgs.length; msgIdx++) {
+				trailingTokens += estimateMessageTokens(firstEntryMsgs[msgIdx]);
+			}
+			for (let entryIdx = usageEntryIdx + 1; entryIdx < projectedEntries.length; entryIdx++) {
+				trailingTokens += estimateMessagesTokens(projectedEntries[entryIdx].messages);
+			}
+			return usageTokens + trailingTokens;
+		}
+	}
+
+	return estimateFallbackProjectedTokens(projectedEntries);
+}
+
+export function recordServerUsageBaseline(
+	state: WindowState,
+	usage: TokenUsage | undefined,
+): WindowState {
+	if (state.prefillBaselineSource === "server") {
+		return state;
+	}
+	const baseline = calculateUsageInputTokens(usage);
+	if (baseline <= 0) {
+		return state;
+	}
+	return {
+		...state,
+		prefillBaselineTokens: Math.floor(baseline),
+		prefillBaselineSource: "server",
+	};
+}
+
+export function setEstimatedBaselineIfMissing(state: WindowState, tokens: number): WindowState {
+	if (state.prefillBaselineSource === "server" || state.prefillBaselineTokens !== null) {
+		return state;
+	}
+	if (!Number.isFinite(tokens)) {
+		return state;
+	}
+	return {
+		...state,
+		prefillBaselineTokens: Math.max(0, Math.floor(tokens)),
+		prefillBaselineSource: "estimated",
+	};
+}
+
+export function advanceWindowState(
+	state: WindowState,
+	compactionLeafId: string | null,
+	now?: number,
+): WindowState {
+	return {
+		...state,
+		windowNumber: state.windowNumber + 1,
+		prefillBaselineTokens: null,
+		prefillBaselineSource: null,
+		lastCompactionLeafId: compactionLeafId,
+		lastCompactionAt: now ?? Date.now(),
+	};
+}
+
+export function computeContextWindowStatus(
+	activeContextTokens: number,
+	contextWindow: number,
+	windowState: WindowState,
+	config: ResolvedModelCompactConfig,
+): ContextWindowStatus {
+	const safeActiveTokens = Math.max(0, Number.isFinite(activeContextTokens) ? activeContextTokens : 0);
+	const safeWindow = Math.max(0, Number.isFinite(contextWindow) ? contextWindow : 0);
+
+	const hardWindowLimit = Math.max(1, Math.floor((safeWindow * config.hardWindowPercent) / 100));
+	const percentLimit = Math.max(1, Math.floor((safeWindow * config.autoCompactPercent) / 100));
+
+	let scopeTokens: number;
+	let autoCompactLimit: number;
+
+	if (config.scope === "body_after_prefix") {
+		const baseline = windowState.prefillBaselineTokens ?? safeActiveTokens;
+		scopeTokens = Math.max(0, safeActiveTokens - baseline);
+		autoCompactLimit =
+			config.bodyAfterPrefixTokenLimit ?? config.autoCompactTokenLimit ?? percentLimit;
+	} else {
+		scopeTokens = safeActiveTokens;
+		autoCompactLimit =
+			config.autoCompactTokenLimit !== undefined
+				? Math.min(percentLimit, config.autoCompactTokenLimit)
+				: percentLimit;
+	}
+
+	const hardLimitReached = safeActiveTokens >= hardWindowLimit;
+	const tokenLimitReached = scopeTokens >= autoCompactLimit || hardLimitReached;
+
+	const postTurnLimit =
+		config.postTurnPercent > 0 ? Math.floor((safeWindow * config.postTurnPercent) / 100) : null;
+	const postTurnReached =
+		postTurnLimit !== null && (tokenLimitReached || safeActiveTokens >= postTurnLimit);
+
+	const asyncThresholdLimit =
+		config.asyncEnabled && config.asyncThresholdPercent > 0
+			? Math.floor((safeWindow * config.asyncThresholdPercent) / 100)
+			: null;
+	const asyncThresholdReached =
+		asyncThresholdLimit !== null && safeActiveTokens >= asyncThresholdLimit;
+
+	const usagePercent =
+		safeWindow > 0 ? Math.round((safeActiveTokens / safeWindow) * 1000) / 10 : 0;
+
+	return {
+		activeContextTokens: safeActiveTokens,
+		scopeTokens,
+		autoCompactLimit,
+		hardWindowLimit,
+		postTurnLimit,
+		asyncThresholdLimit,
+		prefillBaselineTokens: windowState.prefillBaselineTokens,
+		usagePercent,
+		tokenLimitReached,
+		hardLimitReached,
+		postTurnReached,
+		asyncThresholdReached,
+	};
+}
+
+export function evaluateCompactionTrigger(input: TriggerEvaluationInput): TriggerDecision {
+	const {
+		phase,
+		activeContextTokens,
+		currentModel,
+		previousModel,
+		windowState,
+		config,
+		hasPendingAsyncCandidate,
+		hasInFlightAsync,
+		hasFollowUpWork,
+	} = input;
+
+	const status = computeContextWindowStatus(
+		activeContextTokens,
+		currentModel.contextWindow,
+		windowState,
+		config,
+	);
+
+	if (!config.enabled || currentModel.contextWindow <= 0) {
+		return {
+			action: "none",
+			reason: "disabled_or_invalid_window",
+			status,
+		};
+	}
+
+	// Priority 1: ModelDownshift pre-compaction using the larger previous model.
+	if (
+		config.modelDownshiftEnabled &&
+		previousModel != null &&
+		previousModel.contextWindow > currentModel.contextWindow &&
+		(status.activeContextTokens >= status.autoCompactLimit ||
+			status.activeContextTokens >= status.hardWindowLimit)
+	) {
+		return {
+			action: "model_downshift",
+			reason: "model_downshift_threshold_reached",
+			status,
+			compactionModel: previousModel,
+		};
+	}
+
+	// Priority 2: Synchronous compaction when token limit or hard window limit is reached.
+	const canSyncInPhase =
+		phase === "pre_turn" ||
+		(phase === "mid_turn" && hasFollowUpWork) ||
+		phase === "post_turn";
+
+	if (status.tokenLimitReached && canSyncInPhase) {
+		return {
+			action: "sync_compact",
+			reason: status.hardLimitReached ? "hard_window_limit_reached" : "auto_compact_limit_reached",
+			status,
+		};
+	}
+
+	// Priority 3: Idle post-turn compaction.
+	if (phase === "post_turn" && !hasFollowUpWork && status.postTurnReached) {
+		return {
+			action: "post_turn_compact",
+			reason: "post_turn_threshold_reached",
+			status,
+		};
+	}
+
+	// Priority 4: Background speculative async compaction (only ahead of sync threshold).
+	if (
+		config.asyncEnabled &&
+		!hasPendingAsyncCandidate &&
+		!hasInFlightAsync &&
+		status.asyncThresholdReached &&
+		!status.tokenLimitReached
+	) {
+		return {
+			action: "start_async",
+			reason: "async_threshold_reached",
+			status,
+		};
+	}
+
+	return {
+		action: "none",
+		reason: "below_thresholds",
+		status,
+	};
+}

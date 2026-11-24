@@ -1,0 +1,1084 @@
+/**
+ * Pi Extension entry point for pi-codex-compact.
+ *
+ * Bridges Pi's runtime lifecycle hooks and commands to the host-independent
+ * core modules. Intentionally avoids runtime imports from @earendil-works/*
+ * so unit and integration tests can execute directly under Node's test runner.
+ */
+
+import { AsyncCompactor, resolveAsyncInstall } from "./async-compactor.ts";
+import {
+	DEFAULT_CODEX_COMPACT_CONFIG,
+	loadCodexCompactConfig,
+	resolveModelCompactConfig,
+	validateConfig,
+} from "./config.ts";
+import {
+	buildHybridRetentionPlan,
+	buildSimpleProjection,
+	formatCompactionSummary,
+} from "./history-retention.ts";
+import { summarizeForCompaction } from "./summarizer.ts";
+import {
+	WINDOW_STATE_CUSTOM_TYPE,
+	advanceWindowState,
+	computeContextWindowStatus,
+	createInitialWindowState,
+	estimateActiveContextTokens,
+	evaluateCompactionTrigger,
+	formatModelKey,
+	recordServerUsageBaseline,
+	restoreWindowStateFromEntries,
+} from "./token-window.ts";
+import type {
+	AgentLikeMessage,
+	AssistantLikeMessage,
+	AsyncCompactionCandidate,
+	AsyncCompactionSnapshot,
+	CodexCompactConfig,
+	CodexCompactionDetails,
+	ContextWindowStatus,
+	HybridRetentionPlan,
+	ModelLike,
+	ModelSnapshot,
+	ProjectedEntryLike,
+	ResolvedModelCompactConfig,
+	SessionEntryLike,
+	SummaryModelRequest,
+	SummaryModelRunner,
+	TokenUsage,
+	ToolLike,
+	WindowState,
+} from "./types.ts";
+import {
+	STATUS_KEY,
+	formatCommandHelp,
+	formatDetailedStatusReport,
+	formatStatusBarText,
+	parseCodexCompactCommandArgs,
+} from "./ui-status.ts";
+
+export interface CodexCompactExtensionDeps {
+	configOverride?: Partial<CodexCompactConfig>;
+	now?: () => number;
+	summarize?: typeof summarizeForCompaction;
+}
+
+interface CompactionRunOutput {
+	summary: string;
+	firstKeptEntryId: string | null;
+	tokensBefore: number;
+	usage?: TokenUsage;
+	details: CodexCompactionDetails;
+}
+
+function isAbortError(error: unknown): boolean {
+	if (!(error instanceof Error)) {
+		return false;
+	}
+	return error.name === "AbortError" || /\babort(?:ed)?\b/i.test(error.message);
+}
+
+function toModelSnapshot(model: ModelLike | ModelSnapshot | undefined | null): ModelSnapshot | null {
+	if (!model) {
+		return null;
+	}
+	return {
+		provider: model.provider,
+		id: model.id,
+		contextWindow: model.contextWindow,
+	};
+}
+
+function getActiveToolDefinitions(pi: any): ToolLike[] | undefined {
+	if (typeof pi?.getActiveTools !== "function" || typeof pi?.getAllTools !== "function") {
+		return undefined;
+	}
+	const activeNames = pi.getActiveTools();
+	const allTools = pi.getAllTools();
+	if (!Array.isArray(activeNames) || !Array.isArray(allTools) || activeNames.length === 0) {
+		return undefined;
+	}
+	const activeSet = new Set<string>(activeNames.filter((name: unknown) => typeof name === "string"));
+	const tools: ToolLike[] = [];
+	for (const tool of allTools) {
+		if (!tool || typeof tool.name !== "string" || !activeSet.has(tool.name)) {
+			continue;
+		}
+		tools.push({
+			name: tool.name,
+			description: typeof tool.description === "string" ? tool.description : "",
+			parameters:
+				tool.parameters && typeof tool.parameters === "object"
+					? (tool.parameters as Record<string, unknown>)
+					: {},
+		});
+	}
+	return tools.length > 0 ? tools : undefined;
+}
+
+function flattenProjectedMessages(entries: readonly ProjectedEntryLike[]): AgentLikeMessage[] {
+	const messages: AgentLikeMessage[] = [];
+	for (const entry of entries) {
+		for (const message of entry.messages) {
+			messages.push(message);
+		}
+	}
+	return messages;
+}
+
+export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (pi: any) => void {
+	const now = deps?.now ?? Date.now;
+	const summarize = deps?.summarize ?? summarizeForCompaction;
+
+	return function codexCompactExtension(pi: any): void {
+		const initialValidation = validateConfig(deps?.configOverride);
+		let rawConfig: CodexCompactConfig = deps?.configOverride
+			? initialValidation.config
+			: { ...DEFAULT_CODEX_COMPACT_CONFIG, modelOverrides: {} };
+		let configWarnings: string[] = [...initialValidation.warnings];
+		let configSources: string[] = deps?.configOverride ? ["override"] : [];
+		let windowState: WindowState = createInitialWindowState(null);
+		const asyncCompactor = new AsyncCompactor();
+		let pendingDownshiftModel: ModelLike | null = null;
+		let downshiftCompactionPending = false;
+		let runtimeEnabledOverride: boolean | null = null;
+		let lastStatus: ContextWindowStatus | undefined = undefined;
+		let isCompactingLocally = false;
+
+		function getEffectiveConfig(model?: ModelLike | ModelSnapshot | null): ResolvedModelCompactConfig {
+			const resolved = resolveModelCompactConfig(rawConfig, model);
+			if (runtimeEnabledOverride !== null) {
+				return {
+					...resolved,
+					enabled: runtimeEnabledOverride,
+				};
+			}
+			return resolved;
+		}
+
+		function notify(ctx: any, message: string, level: "info" | "warning" | "error" = "info"): void {
+			if (ctx?.hasUI && typeof ctx?.ui?.notify === "function") {
+				ctx.ui.notify(message, level);
+			}
+		}
+
+		function getBranchEntries(ctx: any): SessionEntryLike[] {
+			if (typeof ctx?.sessionManager?.getBranch === "function") {
+				const entries = ctx.sessionManager.getBranch();
+				if (Array.isArray(entries)) {
+					return entries as SessionEntryLike[];
+				}
+			}
+			return [];
+		}
+
+		function refreshStatus(ctx: any, overrideActiveTokens?: number): ContextWindowStatus | undefined {
+			const currentModel = ctx?.model as ModelLike | undefined;
+			const resolved = getEffectiveConfig(currentModel);
+
+			if (currentModel) {
+				let activeTokens = overrideActiveTokens;
+				if (activeTokens === undefined) {
+					const branchEntries = getBranchEntries(ctx);
+					if (branchEntries.length > 0) {
+						const projection = buildSimpleProjection(branchEntries);
+						activeTokens = estimateActiveContextTokens(projection, branchEntries);
+					} else {
+						const contextUsage = ctx?.getContextUsage?.();
+						if (typeof contextUsage?.tokens === "number") {
+							activeTokens = contextUsage.tokens;
+						} else {
+							activeTokens = 0;
+						}
+					}
+				}
+				lastStatus = computeContextWindowStatus(
+					activeTokens,
+					currentModel.contextWindow,
+					windowState,
+					resolved,
+				);
+			} else {
+				lastStatus = undefined;
+			}
+
+			const statusText = formatStatusBarText({
+				enabled: resolved.enabled,
+				status: lastStatus,
+				windowState,
+				asyncState: asyncCompactor.getVisualState(),
+				config: resolved,
+			});
+
+			if (typeof ctx?.ui?.setStatus === "function") {
+				ctx.ui.setStatus(STATUS_KEY, statusText);
+			}
+
+			return lastStatus;
+		}
+
+		function buildSummaryRunner(ctx: any): SummaryModelRunner {
+			return async (req: SummaryModelRequest): Promise<AssistantLikeMessage> => {
+				const stream = ctx.modelRegistry.streamSimple(
+					req.model,
+					{
+						systemPrompt: req.systemPrompt,
+						messages: req.messages,
+						tools: req.tools,
+					},
+					{
+						toolChoice: req.toolChoice,
+						sessionId: req.sessionId,
+						cacheRetention: req.cacheRetention,
+						reasoning: req.reasoning,
+						signal: req.signal,
+					},
+				);
+				const result =
+					stream && typeof stream.result === "function" ? await stream.result() : await stream;
+				return result as AssistantLikeMessage;
+			};
+		}
+
+		async function runCompactionWithModel(args: {
+			ctx: any;
+			branchEntries: readonly SessionEntryLike[];
+			targetModel: ModelLike;
+			triggerPhase: CodexCompactionDetails["triggerPhase"];
+			customInstructions?: string;
+			signal?: AbortSignal;
+			precomputedProjection?: ProjectedEntryLike[];
+			precomputedPlan?: HybridRetentionPlan;
+		}): Promise<CompactionRunOutput | null> {
+			const resolved = getEffectiveConfig(args.targetModel);
+			const projection = args.precomputedProjection ?? buildSimpleProjection(args.branchEntries);
+			const plan =
+				args.precomputedPlan ??
+				buildHybridRetentionPlan(projection, args.branchEntries, resolved);
+
+			if (!plan) {
+				return null;
+			}
+
+			const activeMessages = flattenProjectedMessages(projection);
+			const messagesToSummarize = flattenProjectedMessages(plan.compactedEntries);
+			const tools = getActiveToolDefinitions(pi);
+			const systemPrompt =
+				typeof args.ctx?.getSystemPrompt === "function"
+					? args.ctx.getSystemPrompt()
+					: undefined;
+			const sessionId =
+				typeof args.ctx?.sessionManager?.getSessionId === "function"
+					? args.ctx.sessionManager.getSessionId()
+					: undefined;
+
+			const result = await summarize({
+				model: args.targetModel,
+				systemPrompt,
+				tools,
+				activeMessages,
+				messagesToSummarize,
+				previousSummary: plan.previousSummary,
+				customInstructions: args.customInstructions,
+				sessionId,
+				thinkingLevel: args.ctx?.thinkingLevel,
+				config: resolved,
+				signal: args.signal,
+				runModel: buildSummaryRunner(args.ctx),
+			});
+
+			const summary = formatCompactionSummary(result.summary, plan);
+			const modelKey = formatModelKey(args.targetModel);
+			const details: CodexCompactionDetails = {
+				version: 1,
+				source: "pi-codex-compact",
+				triggerPhase: args.triggerPhase,
+				strategy: result.strategy,
+				windowNumber: windowState.windowNumber + 1,
+				modelKey,
+				readFiles: plan.fileOps.readFiles,
+				modifiedFiles: plan.fileOps.modifiedFiles,
+				retainedUserGoalCount: plan.retainedUserGoals.length,
+				preTrimmedToolResults: result.preTrimmedToolResults,
+				droppedOldestGroups: result.droppedOldestGroups,
+				cacheReadTokens: result.cacheReadTokens,
+			};
+
+			return {
+				summary,
+				firstKeptEntryId: plan.firstKeptEntryId,
+				tokensBefore: plan.tokensBefore,
+				usage: result.usage,
+				details,
+			};
+		}
+
+		function buildBoundaryCompactionResult(
+			existingEntries: readonly unknown[] | undefined,
+			compaction: {
+				summary: string;
+				firstKeptEntryId: string | null;
+				usage?: TokenUsage;
+				details: CodexCompactionDetails;
+			},
+			ctx: any,
+		): { entries: unknown[] } {
+			windowState = advanceWindowState(windowState, null, now());
+			pendingDownshiftModel = null;
+			downshiftCompactionPending = false;
+
+			const compactionDraft = {
+				type: "compaction" as const,
+				summary: compaction.summary,
+				firstKeptEntryId: compaction.firstKeptEntryId,
+				details: compaction.details,
+				...(compaction.usage !== undefined ? { usage: compaction.usage } : {}),
+			};
+			const windowDraft = {
+				type: "custom" as const,
+				customType: WINDOW_STATE_CUSTOM_TYPE,
+				data: windowState,
+			};
+
+			refreshStatus(ctx);
+
+			return {
+				entries: [...(existingEntries ?? []), compactionDraft, windowDraft],
+			};
+		}
+
+		function tryBuildReadyAsyncBoundaryResult(
+			ctx: any,
+			branchEntries: readonly SessionEntryLike[],
+			modelKey: string,
+			existingEntries: readonly unknown[] | undefined,
+		): { entries: unknown[] } | null {
+			const candidate = asyncCompactor.peekReadyCandidate();
+			if (!candidate) {
+				return null;
+			}
+			const resolution = resolveAsyncInstall(candidate, branchEntries, modelKey);
+			if (!resolution.valid) {
+				asyncCompactor.cancel(resolution.invalidReason ?? "invalid_candidate");
+				return null;
+			}
+			asyncCompactor.takeReadyCandidate();
+			return buildBoundaryCompactionResult(
+				existingEntries,
+				{
+					summary: candidate.formattedSummary,
+					firstKeptEntryId: resolution.firstKeptEntryId,
+					usage: candidate.usage,
+					details: {
+						...candidate.details,
+						asyncInstalled: true,
+					},
+				},
+				ctx,
+			);
+		}
+
+		function startBackgroundCompaction(
+			ctx: any,
+			branchEntries: readonly SessionEntryLike[],
+			projection: readonly ProjectedEntryLike[],
+			currentModel: ModelLike,
+			resolved: ResolvedModelCompactConfig,
+		): boolean {
+			if (branchEntries.length === 0) {
+				return false;
+			}
+			const plan = buildHybridRetentionPlan(projection, branchEntries, resolved);
+			if (!plan) {
+				return false;
+			}
+
+			const modelKey = formatModelKey(currentModel);
+			const snapshot: AsyncCompactionSnapshot = {
+				snapshotLeafId: branchEntries[branchEntries.length - 1].id,
+				branchEntryIds: branchEntries.map((entry) => entry.id),
+				modelKey,
+				windowNumber: windowState.windowNumber,
+				plan,
+			};
+
+			const activeMessages = flattenProjectedMessages(projection);
+			const messagesToSummarize = flattenProjectedMessages(plan.compactedEntries);
+			const tools = getActiveToolDefinitions(pi);
+			const systemPrompt =
+				typeof ctx?.getSystemPrompt === "function" ? ctx.getSystemPrompt() : undefined;
+			const sessionId =
+				typeof ctx?.sessionManager?.getSessionId === "function"
+					? ctx.sessionManager.getSessionId()
+					: undefined;
+			const thinkingLevel = ctx?.thinkingLevel;
+			const runModel = buildSummaryRunner(ctx);
+			const targetWindowNumber = windowState.windowNumber + 1;
+
+			return asyncCompactor.start({
+				snapshot,
+				now,
+				onStateChange: () => {
+					refreshStatus(ctx);
+				},
+				execute: async (signal: AbortSignal) => {
+					const result = await summarize({
+						model: currentModel,
+						systemPrompt,
+						tools,
+						activeMessages,
+						messagesToSummarize,
+						previousSummary: plan.previousSummary,
+						sessionId,
+						thinkingLevel,
+						config: resolved,
+						signal,
+						runModel,
+					});
+
+					const formattedSummary = formatCompactionSummary(result.summary, plan);
+					const details: CodexCompactionDetails = {
+						version: 1,
+						source: "pi-codex-compact",
+						triggerPhase: "async",
+						strategy: result.strategy,
+						windowNumber: targetWindowNumber,
+						modelKey,
+						readFiles: plan.fileOps.readFiles,
+						modifiedFiles: plan.fileOps.modifiedFiles,
+						retainedUserGoalCount: plan.retainedUserGoals.length,
+						preTrimmedToolResults: result.preTrimmedToolResults,
+						droppedOldestGroups: result.droppedOldestGroups,
+						cacheReadTokens: result.cacheReadTokens,
+					};
+
+					return {
+						formattedSummary,
+						usage: result.usage,
+						details,
+					};
+				},
+			});
+		}
+
+		// =========================================================================
+		// Lifecycle Event Handlers
+		// =========================================================================
+
+		pi.on("session_start", (_event: any, ctx: any) => {
+			const loaded = loadCodexCompactConfig({
+				cwd: ctx?.cwd,
+				override: deps?.configOverride,
+			});
+			rawConfig = loaded.config;
+			configWarnings = loaded.warnings;
+			configSources = loaded.sources;
+
+			asyncCompactor.cancel("session_start");
+			pendingDownshiftModel = null;
+			downshiftCompactionPending = false;
+			isCompactingLocally = false;
+
+			const branchEntries = getBranchEntries(ctx);
+			windowState = restoreWindowStateFromEntries(branchEntries, toModelSnapshot(ctx?.model));
+
+			if (configWarnings.length > 0) {
+				notify(
+					ctx,
+					`Codex Compact config warnings (${configWarnings.length}): ${configWarnings[0]}`,
+					"warning",
+				);
+			}
+
+			refreshStatus(ctx);
+		});
+
+		pi.on("session_tree", (_event: any, ctx: any) => {
+			asyncCompactor.cancel("session_tree");
+			pendingDownshiftModel = null;
+			downshiftCompactionPending = false;
+
+			const branchEntries = getBranchEntries(ctx);
+			windowState = restoreWindowStateFromEntries(branchEntries, toModelSnapshot(ctx?.model));
+			refreshStatus(ctx);
+		});
+
+		pi.on("model_select", (event: any, ctx: any) => {
+			asyncCompactor.cancel("model_select");
+
+			const prevModel = event?.previousModel as ModelLike | undefined;
+			const nextModel = (event?.model ?? ctx?.model) as ModelLike | undefined;
+
+			if (prevModel && nextModel) {
+				const branchEntries = getBranchEntries(ctx);
+				const projection = buildSimpleProjection(branchEntries);
+				const activeTokens = estimateActiveContextTokens(projection, branchEntries);
+				const resolved = getEffectiveConfig(nextModel);
+
+				const decision = evaluateCompactionTrigger({
+					phase: "pre_turn",
+					activeContextTokens: activeTokens,
+					currentModel: toModelSnapshot(nextModel)!,
+					previousModel: toModelSnapshot(prevModel),
+					windowState,
+					config: resolved,
+					hasPendingAsyncCandidate: false,
+					hasInFlightAsync: false,
+					hasFollowUpWork: false,
+				});
+
+				windowState = {
+					...windowState,
+					lastModel: toModelSnapshot(nextModel),
+				};
+
+				if (decision.action === "model_downshift") {
+					pendingDownshiftModel = prevModel;
+					refreshStatus(ctx, activeTokens);
+
+					if (typeof ctx?.isIdle === "function" && ctx.isIdle() && typeof ctx?.compact === "function") {
+						downshiftCompactionPending = true;
+						notify(
+							ctx,
+							`Model downshift detected (${formatModelKey(prevModel)} -> ${formatModelKey(nextModel)}); compacting with previous model.`,
+							"info",
+						);
+						ctx.compact();
+					}
+					return;
+				}
+			} else if (nextModel) {
+				windowState = {
+					...windowState,
+					lastModel: toModelSnapshot(nextModel),
+				};
+			}
+
+			pendingDownshiftModel = null;
+			downshiftCompactionPending = false;
+			refreshStatus(ctx);
+		});
+
+		pi.on("before_agent_start", (_event: any, ctx: any) => {
+			const currentModel = ctx?.model as ModelLike | undefined;
+			if (!currentModel) {
+				refreshStatus(ctx);
+				return;
+			}
+
+			const resolved = getEffectiveConfig(currentModel);
+			if (pendingDownshiftModel && resolved.enabled) {
+				const branchEntries = getBranchEntries(ctx);
+				const projection = buildSimpleProjection(branchEntries);
+				const activeTokens = estimateActiveContextTokens(projection, branchEntries);
+
+				const decision = evaluateCompactionTrigger({
+					phase: "pre_turn",
+					activeContextTokens: activeTokens,
+					currentModel: toModelSnapshot(currentModel)!,
+					previousModel: toModelSnapshot(pendingDownshiftModel),
+					windowState,
+					config: resolved,
+					hasPendingAsyncCandidate: asyncCompactor.hasReadyCandidate(),
+					hasInFlightAsync: asyncCompactor.hasInFlight(),
+					hasFollowUpWork: false,
+				});
+
+				if (decision.action === "model_downshift") {
+					notify(
+						ctx,
+						`Context exceeds ${formatModelKey(currentModel)} limit; downshift compaction will use ${formatModelKey(pendingDownshiftModel)}.`,
+						"info",
+					);
+				} else {
+					pendingDownshiftModel = null;
+					downshiftCompactionPending = false;
+				}
+				refreshStatus(ctx, activeTokens);
+				return;
+			}
+
+			refreshStatus(ctx);
+		});
+
+		pi.on("session_before_compact", async (event: any, ctx: any) => {
+			const currentModel = ctx?.model as ModelLike | undefined;
+			const resolved = getEffectiveConfig(currentModel);
+			if (!resolved.enabled || !currentModel) {
+				return undefined;
+			}
+
+			const branchEntries = (event?.branchEntries ?? getBranchEntries(ctx)) as SessionEntryLike[];
+			const modelKey = formatModelKey(currentModel);
+
+			// Zero-latency install of ready async candidate when no custom instructions override it.
+			if (!event?.customInstructions && !downshiftCompactionPending) {
+				const candidate = asyncCompactor.peekReadyCandidate();
+				if (candidate) {
+					const resolution = resolveAsyncInstall(candidate, branchEntries, modelKey);
+					if (resolution.valid) {
+						asyncCompactor.takeReadyCandidate();
+						pendingDownshiftModel = null;
+						downshiftCompactionPending = false;
+						refreshStatus(ctx);
+						return {
+							compaction: {
+								summary: candidate.formattedSummary,
+								firstKeptEntryId: resolution.firstKeptEntryId ?? (null as unknown as string),
+								tokensBefore: candidate.snapshot.plan.tokensBefore,
+								usage: candidate.usage,
+								details: {
+									...candidate.details,
+									asyncInstalled: true,
+								},
+							},
+						};
+					}
+					asyncCompactor.cancel(resolution.invalidReason ?? "invalid_candidate");
+				}
+			}
+
+			asyncCompactor.cancel("session_before_compact");
+
+			const useDownshiftModel =
+				pendingDownshiftModel !== null &&
+				(downshiftCompactionPending || event?.reason !== "manual");
+			const compactionModel = useDownshiftModel ? pendingDownshiftModel! : currentModel;
+
+			downshiftCompactionPending = false;
+			if (useDownshiftModel) {
+				pendingDownshiftModel = null;
+			}
+
+			const triggerPhase: CodexCompactionDetails["triggerPhase"] = useDownshiftModel
+				? "pre_turn"
+				: event?.reason === "manual"
+					? "manual"
+					: event?.reason === "overflow"
+						? "overflow"
+						: "pre_turn";
+
+			isCompactingLocally = true;
+			try {
+				const result = await runCompactionWithModel({
+					ctx,
+					branchEntries,
+					targetModel: compactionModel,
+					triggerPhase,
+					customInstructions: event?.customInstructions,
+					signal: event?.signal,
+				});
+
+				if (!result) {
+					return undefined;
+				}
+
+				return {
+					compaction: {
+						summary: result.summary,
+						firstKeptEntryId: result.firstKeptEntryId ?? (null as unknown as string),
+						tokensBefore: result.tokensBefore,
+						usage: result.usage,
+						details: result.details,
+					},
+				};
+			} catch (error) {
+				if (event?.signal?.aborted || isAbortError(error)) {
+					return { cancel: true };
+				}
+				const message = error instanceof Error ? error.message : String(error);
+				notify(
+					ctx,
+					`Codex Compact failed (${message}); falling back to Pi built-in compaction.`,
+					"warning",
+				);
+				return undefined;
+			} finally {
+				isCompactingLocally = false;
+			}
+		});
+
+		pi.on("session_compact", (event: any, ctx: any) => {
+			windowState = advanceWindowState(
+				windowState,
+				event?.compactionEntry?.id ?? null,
+				now(),
+			);
+			pendingDownshiftModel = null;
+			downshiftCompactionPending = false;
+			asyncCompactor.cancel("session_compact");
+
+			if (typeof pi?.appendEntry === "function") {
+				pi.appendEntry(WINDOW_STATE_CUSTOM_TYPE, windowState);
+			}
+			refreshStatus(ctx);
+		});
+
+		pi.on("turn_end", async (event: any, ctx: any) => {
+			const currentModel = ctx?.model as ModelLike | undefined;
+			const resolved = getEffectiveConfig(currentModel);
+
+			if (!resolved.enabled || event?.outcome !== "completed" || !currentModel) {
+				refreshStatus(ctx);
+				return undefined;
+			}
+
+			// Avoid appending a duplicate compaction draft if another handler already added one.
+			if (Array.isArray(event?.entries) && event.entries.some((d: any) => d?.type === "compaction")) {
+				refreshStatus(ctx);
+				return undefined;
+			}
+
+			// Lock the window's server usage prefill baseline on the first observed assistant turn.
+			if (event?.message?.role === "assistant" && event.message.usage) {
+				windowState = recordServerUsageBaseline(windowState, event.message.usage);
+			}
+
+			const branchEntries = getBranchEntries(ctx);
+			const projection = buildSimpleProjection(branchEntries);
+			const activeTokens = estimateActiveContextTokens(projection, branchEntries);
+			const modelKey = formatModelKey(currentModel);
+
+			// 1. Install a ready background candidate immediately if still valid.
+			const readyResult = tryBuildReadyAsyncBoundaryResult(
+				ctx,
+				branchEntries,
+				modelKey,
+				event?.entries,
+			);
+			if (readyResult) {
+				return readyResult;
+			}
+
+			// 2. Evaluate mid-turn trigger policy.
+			const hasFollowUpWork =
+				(event?.toolResults?.length ?? 0) > 0 ||
+				(event?.context?.pendingMessages?.length ?? 0) > 0 ||
+				Boolean(event?.context?.canContinue);
+
+			const decision = evaluateCompactionTrigger({
+				phase: "mid_turn",
+				activeContextTokens: activeTokens,
+				currentModel: toModelSnapshot(currentModel)!,
+				previousModel: toModelSnapshot(pendingDownshiftModel),
+				windowState,
+				config: resolved,
+				hasPendingAsyncCandidate: asyncCompactor.hasReadyCandidate(),
+				hasInFlightAsync: asyncCompactor.hasInFlight(),
+				hasFollowUpWork,
+			});
+
+			lastStatus = decision.status;
+
+			if (decision.action === "sync_compact" || decision.action === "model_downshift") {
+				if (isCompactingLocally) {
+					refreshStatus(ctx, activeTokens);
+					return undefined;
+				}
+				asyncCompactor.cancel(decision.reason);
+
+				const targetModel =
+					decision.action === "model_downshift" && pendingDownshiftModel
+						? pendingDownshiftModel
+						: currentModel;
+
+				isCompactingLocally = true;
+				try {
+					const result = await runCompactionWithModel({
+						ctx,
+						branchEntries,
+						targetModel,
+						triggerPhase: "mid_turn",
+						signal: ctx?.signal,
+						precomputedProjection: projection,
+					});
+
+					if (!result) {
+						refreshStatus(ctx, activeTokens);
+						return undefined;
+					}
+
+					return buildBoundaryCompactionResult(event?.entries, result, ctx);
+				} catch (error) {
+					if (!isAbortError(error)) {
+						const message = error instanceof Error ? error.message : String(error);
+						notify(ctx, `Mid-turn compaction failed: ${message}`, "warning");
+					}
+					refreshStatus(ctx, activeTokens);
+					return undefined;
+				} finally {
+					isCompactingLocally = false;
+				}
+			}
+
+			if (decision.action === "start_async") {
+				startBackgroundCompaction(ctx, branchEntries, projection, currentModel, resolved);
+				refreshStatus(ctx, activeTokens);
+				return undefined;
+			}
+
+			refreshStatus(ctx, activeTokens);
+			return undefined;
+		});
+
+		pi.on("agent_before_settle", async (event: any, ctx: any) => {
+			const currentModel = ctx?.model as ModelLike | undefined;
+			const resolved = getEffectiveConfig(currentModel);
+
+			if (
+				!resolved.enabled ||
+				event?.outcome !== "completed" ||
+				!currentModel ||
+				(event?.context?.pendingMessages?.length ?? 0) > 0
+			) {
+				refreshStatus(ctx);
+				return undefined;
+			}
+
+			if (Array.isArray(event?.entries) && event.entries.some((d: any) => d?.type === "compaction")) {
+				refreshStatus(ctx);
+				return undefined;
+			}
+
+			const branchEntries = getBranchEntries(ctx);
+			const projection = buildSimpleProjection(branchEntries);
+			const activeTokens = estimateActiveContextTokens(projection, branchEntries);
+			const modelKey = formatModelKey(currentModel);
+
+			// 1. Install ready background candidate immediately if valid.
+			const readyResult = tryBuildReadyAsyncBoundaryResult(
+				ctx,
+				branchEntries,
+				modelKey,
+				event?.entries,
+			);
+			if (readyResult) {
+				return readyResult;
+			}
+
+			// 2. Evaluate post-turn idle trigger policy.
+			const decision = evaluateCompactionTrigger({
+				phase: "post_turn",
+				activeContextTokens: activeTokens,
+				currentModel: toModelSnapshot(currentModel)!,
+				previousModel: toModelSnapshot(pendingDownshiftModel),
+				windowState,
+				config: resolved,
+				hasPendingAsyncCandidate: asyncCompactor.hasReadyCandidate(),
+				hasInFlightAsync: asyncCompactor.hasInFlight(),
+				hasFollowUpWork: false,
+			});
+
+			lastStatus = decision.status;
+
+			if (
+				decision.action === "post_turn_compact" ||
+				decision.action === "sync_compact" ||
+				decision.action === "model_downshift"
+			) {
+				if (isCompactingLocally) {
+					refreshStatus(ctx, activeTokens);
+					return undefined;
+				}
+
+				// If a background compaction is already in flight, await and validate it before
+				// falling back to a fresh synchronous compaction call.
+				if (decision.action !== "model_downshift" && asyncCompactor.hasInFlight()) {
+					const awaited: AsyncCompactionCandidate | null = await asyncCompactor.waitForPending();
+					if (awaited) {
+						const latestBranch = getBranchEntries(ctx);
+						const resolution = resolveAsyncInstall(awaited, latestBranch, modelKey);
+						if (resolution.valid) {
+							asyncCompactor.takeReadyCandidate();
+							return buildBoundaryCompactionResult(
+								event?.entries,
+								{
+									summary: awaited.formattedSummary,
+									firstKeptEntryId: resolution.firstKeptEntryId,
+									usage: awaited.usage,
+									details: {
+										...awaited.details,
+										asyncInstalled: true,
+									},
+								},
+								ctx,
+							);
+						}
+						asyncCompactor.cancel(resolution.invalidReason ?? "invalid_candidate");
+					}
+				}
+
+				asyncCompactor.cancel(decision.reason);
+
+				const targetModel =
+					decision.action === "model_downshift" && pendingDownshiftModel
+						? pendingDownshiftModel
+						: currentModel;
+
+				isCompactingLocally = true;
+				try {
+					const result = await runCompactionWithModel({
+						ctx,
+						branchEntries,
+						targetModel,
+						triggerPhase: "post_turn",
+						signal: ctx?.signal,
+						precomputedProjection: projection,
+					});
+
+					if (!result) {
+						refreshStatus(ctx, activeTokens);
+						return undefined;
+					}
+
+					return buildBoundaryCompactionResult(event?.entries, result, ctx);
+				} catch (error) {
+					if (!isAbortError(error)) {
+						const message = error instanceof Error ? error.message : String(error);
+						notify(ctx, `Post-turn compaction failed: ${message}`, "warning");
+					}
+					refreshStatus(ctx, activeTokens);
+					return undefined;
+				} finally {
+					isCompactingLocally = false;
+				}
+			}
+
+			if (decision.action === "start_async") {
+				startBackgroundCompaction(ctx, branchEntries, projection, currentModel, resolved);
+				refreshStatus(ctx, activeTokens);
+				return undefined;
+			}
+
+			refreshStatus(ctx, activeTokens);
+			return undefined;
+		});
+
+		pi.on("session_shutdown", () => {
+			asyncCompactor.cancel("shutdown");
+		});
+
+		// =========================================================================
+		// Slash Command: /codex-compact
+		// =========================================================================
+
+		if (typeof pi?.registerCommand === "function") {
+			pi.registerCommand("codex-compact", {
+				description: "Inspect and control Codex-inspired automatic context compaction",
+				handler: async (args: string, ctx: any) => {
+					const { subcommand, rest } = parseCodexCompactCommandArgs(args ?? "");
+					const currentModel = ctx?.model as ModelLike | undefined;
+					const resolved = getEffectiveConfig(currentModel);
+
+					switch (subcommand) {
+						case "status": {
+							const status = refreshStatus(ctx);
+							const report = formatDetailedStatusReport({
+								config: resolved,
+								rawConfig,
+								status,
+								windowState,
+								asyncState: asyncCompactor.getVisualState(),
+								modelKey: currentModel ? formatModelKey(currentModel) : undefined,
+								pendingDownshiftFrom: pendingDownshiftModel
+									? formatModelKey(pendingDownshiftModel)
+									: null,
+								warnings: configWarnings,
+							});
+							notify(ctx, report, "info");
+							break;
+						}
+						case "config": {
+							const status = refreshStatus(ctx);
+							const report = formatDetailedStatusReport({
+								config: resolved,
+								rawConfig,
+								status,
+								windowState,
+								asyncState: asyncCompactor.getVisualState(),
+								modelKey: currentModel ? formatModelKey(currentModel) : undefined,
+								pendingDownshiftFrom: pendingDownshiftModel
+									? formatModelKey(pendingDownshiftModel)
+									: null,
+								warnings: configWarnings,
+							});
+							const sourcesLine = `Config sources: ${
+								configSources.length > 0 ? configSources.join(", ") : "defaults"
+							}`;
+							notify(ctx, `${report}\n${sourcesLine}`, "info");
+							break;
+						}
+						case "now": {
+							if (typeof ctx?.compact === "function") {
+								ctx.compact(rest ? { customInstructions: rest } : undefined);
+								notify(
+									ctx,
+									rest
+										? "Compaction requested with custom instructions."
+										: "Compaction requested.",
+									"info",
+								);
+							} else {
+								notify(ctx, "Compaction is not available in this context.", "warning");
+							}
+							break;
+						}
+						case "toggle": {
+							const nextEnabled = !resolved.enabled;
+							runtimeEnabledOverride = nextEnabled;
+							if (!nextEnabled) {
+								asyncCompactor.cancel("disabled");
+							}
+							refreshStatus(ctx);
+							notify(
+								ctx,
+								`Codex Compact ${nextEnabled ? "enabled" : "disabled"}.`,
+								"info",
+							);
+							break;
+						}
+						case "on": {
+							runtimeEnabledOverride = true;
+							refreshStatus(ctx);
+							notify(ctx, "Codex Compact enabled.", "info");
+							break;
+						}
+						case "off": {
+							runtimeEnabledOverride = false;
+							asyncCompactor.cancel("disabled");
+							refreshStatus(ctx);
+							notify(ctx, "Codex Compact disabled.", "info");
+							break;
+						}
+						case "reset-window": {
+							windowState = {
+								...windowState,
+								prefillBaselineTokens: null,
+								prefillBaselineSource: null,
+							};
+							if (typeof pi?.appendEntry === "function") {
+								pi.appendEntry(WINDOW_STATE_CUSTOM_TYPE, windowState);
+							}
+							asyncCompactor.cancel("reset-window");
+							refreshStatus(ctx);
+							notify(
+								ctx,
+								`Window #${windowState.windowNumber} baseline reset.`,
+								"info",
+							);
+							break;
+						}
+						case "help":
+						default: {
+							notify(ctx, formatCommandHelp(), "info");
+							break;
+						}
+					}
+				},
+			});
+		}
+	};
+}
+
+export default createCodexCompactExtension();

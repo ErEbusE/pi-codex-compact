@@ -1,0 +1,863 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, it } from "node:test";
+import { createCodexCompactExtension } from "../src/index.ts";
+import { WINDOW_STATE_CUSTOM_TYPE } from "../src/token-window.ts";
+import type {
+	AgentLikeMessage,
+	AssistantLikeMessage,
+	CodexCompactConfig,
+	CodexCompactionDetails,
+	ModelLike,
+	SessionEntryLike,
+	TokenUsage,
+	ToolLike,
+	WindowState,
+} from "../src/types.ts";
+import { STATUS_KEY } from "../src/ui-status.ts";
+
+interface RecordedStreamCall {
+	model: ModelLike;
+	context: {
+		systemPrompt?: string;
+		messages: unknown[];
+		tools?: ToolLike[];
+	};
+	options: {
+		toolChoice?: string;
+		sessionId?: string;
+		cacheRetention?: string;
+		reasoning?: string;
+		signal?: AbortSignal;
+	};
+}
+
+function deferred<T>() {
+	let resolve!: (value: T) => void;
+	let reject!: (reason?: unknown) => void;
+	const promise = new Promise<T>((res, rej) => {
+		resolve = res;
+		reject = rej;
+	});
+	return { promise, resolve, reject };
+}
+
+function makeUsage(input: number, output = 200, cacheRead = 0): TokenUsage {
+	return {
+		input,
+		output,
+		cacheRead,
+		cacheWrite: 0,
+		totalTokens: input + output + cacheRead,
+	};
+}
+
+function createMockPiHarness(options: {
+	model?: ModelLike;
+	configOverride?: Partial<CodexCompactConfig>;
+	systemPrompt?: string;
+	tools?: ToolLike[];
+	onStreamSimple?: (call: RecordedStreamCall) => Promise<AssistantLikeMessage>;
+} = {}) {
+	const tempDir = mkdtempSync(join(tmpdir(), "pi-codex-compact-int-"));
+	const handlers = new Map<string, Array<(event: any, ctx: any) => any>>();
+	const commands = new Map<string, { description?: string; handler: (args: string, ctx: any) => Promise<void> }>();
+	const branchEntries: SessionEntryLike[] = [];
+	const streamCalls: RecordedStreamCall[] = [];
+	const notifications: Array<{ message: string; level: string }> = [];
+	const statusByKey = new Map<string, string | undefined>();
+	const compactCalls: Array<{ customInstructions?: string } | undefined> = [];
+	let idSeq = 0;
+	let idle = true;
+	let currentModel: ModelLike | undefined = options.model ?? {
+		provider: "openai",
+		id: "gpt-5",
+		contextWindow: 100_000,
+	};
+	const tools: ToolLike[] = options.tools ?? [
+		{ name: "read", description: "Read a file", parameters: { type: "object" } },
+		{ name: "edit", description: "Edit a file", parameters: { type: "object" } },
+	];
+
+	let fakeNow = 1_700_000_000_000;
+	const pendingCompactions: Promise<void>[] = [];
+
+	function nextId(prefix = "e"): string {
+		idSeq++;
+		return `${prefix}${idSeq}`;
+	}
+
+	function lastEntryId(): string | null {
+		return branchEntries.length > 0 ? branchEntries[branchEntries.length - 1].id : null;
+	}
+
+	function appendMessage(message: AgentLikeMessage, explicitId?: string): SessionEntryLike {
+		const entry: SessionEntryLike = {
+			type: "message",
+			id: explicitId ?? nextId("m"),
+			parentId: lastEntryId(),
+			timestamp: new Date(fakeNow++).toISOString(),
+			message,
+		};
+		branchEntries.push(entry);
+		return entry;
+	}
+
+	function appendCustomEntry(customType: string, data: unknown): SessionEntryLike {
+		const entry: SessionEntryLike = {
+			type: "custom",
+			id: nextId("x"),
+			parentId: lastEntryId(),
+			timestamp: new Date(fakeNow++).toISOString(),
+			customType,
+			data,
+		};
+		branchEntries.push(entry);
+		return entry;
+	}
+
+	function applyBoundaryDrafts(drafts: any[] | undefined): SessionEntryLike[] {
+		if (!Array.isArray(drafts) || drafts.length === 0) {
+			return [];
+		}
+		const appended: SessionEntryLike[] = [];
+		for (const draft of drafts) {
+			if (draft.type === "compaction") {
+				const entry: SessionEntryLike = {
+					type: "compaction",
+					id: nextId("c"),
+					parentId: lastEntryId(),
+					timestamp: new Date(fakeNow++).toISOString(),
+					summary: draft.summary,
+					firstKeptEntryId: draft.firstKeptEntryId,
+					details: draft.details,
+					usage: draft.usage,
+					fromHook: true,
+				};
+				branchEntries.push(entry);
+				appended.push(entry);
+			} else if (draft.type === "custom") {
+				appended.push(appendCustomEntry(draft.customType, draft.data));
+			}
+		}
+		return appended;
+	}
+
+	async function emit(eventName: string, event: any): Promise<any> {
+		const list = handlers.get(eventName) ?? [];
+		let lastResult: any = undefined;
+		for (const handler of list) {
+			const result = await handler(event, ctx);
+			if (result !== undefined) {
+				lastResult = result;
+			}
+		}
+		return lastResult;
+	}
+
+	const defaultStreamHandler = async (call: RecordedStreamCall): Promise<AssistantLikeMessage> => ({
+		role: "assistant",
+		content: [
+			{
+				type: "text",
+				text: `## Goal\nSummary by ${call.model.provider}/${call.model.id}\n\n## Next Steps\n1. Continue`,
+			},
+		],
+		stopReason: "stop",
+		usage: makeUsage(1500, 300, 1200),
+		timestamp: fakeNow++,
+	});
+
+	const ctx: any = {
+		cwd: tempDir,
+		hasUI: true,
+		mode: "tui",
+		thinkingLevel: "high",
+		signal: undefined,
+		get model() {
+			return currentModel;
+		},
+		set model(value: ModelLike | undefined) {
+			currentModel = value;
+		},
+		ui: {
+			setStatus(key: string, value: string | undefined) {
+				statusByKey.set(key, value);
+			},
+			notify(message: string, level = "info") {
+				notifications.push({ message, level });
+			},
+		},
+		isIdle() {
+			return idle;
+		},
+		getSystemPrompt() {
+			return options.systemPrompt ?? "You are Pi, a coding assistant.";
+		},
+		getContextUsage() {
+			return undefined;
+		},
+		sessionManager: {
+			getBranch() {
+				return [...branchEntries];
+			},
+			getSessionId() {
+				return "session-test-001";
+			},
+		},
+		modelRegistry: {
+			streamSimple(model: ModelLike, context: any, callOptions: any) {
+				const recorded: RecordedStreamCall = { model, context, options: callOptions ?? {} };
+				streamCalls.push(recorded);
+				const handler = options.onStreamSimple ?? defaultStreamHandler;
+				return {
+					result: () => handler(recorded),
+				};
+			},
+		},
+		compact(compactOptions?: { customInstructions?: string }) {
+			compactCalls.push(compactOptions);
+			const job = (async () => {
+				const controller = new AbortController();
+				const beforeResult = await emit("session_before_compact", {
+					type: "session_before_compact",
+					preparation: {},
+					branchEntries: [...branchEntries],
+					customInstructions: compactOptions?.customInstructions,
+					reason: "manual",
+					willRetry: false,
+					signal: controller.signal,
+				});
+				if (beforeResult?.compaction) {
+					const compactionEntry: SessionEntryLike = {
+						type: "compaction",
+						id: nextId("c"),
+						parentId: lastEntryId(),
+						timestamp: new Date(fakeNow++).toISOString(),
+						summary: beforeResult.compaction.summary,
+						firstKeptEntryId: beforeResult.compaction.firstKeptEntryId,
+						tokensBefore: beforeResult.compaction.tokensBefore,
+						details: beforeResult.compaction.details,
+						usage: beforeResult.compaction.usage,
+						fromHook: true,
+					};
+					branchEntries.push(compactionEntry);
+					await emit("session_compact", {
+						type: "session_compact",
+						compactionEntry,
+						fromExtension: true,
+						reason: "manual",
+						willRetry: false,
+					});
+				}
+			})();
+			pendingCompactions.push(job);
+		},
+	};
+
+	const pi = {
+		on(eventName: string, handler: (event: any, ctx: any) => any) {
+			const existing = handlers.get(eventName) ?? [];
+			existing.push(handler);
+			handlers.set(eventName, existing);
+			return () => {
+				const list = handlers.get(eventName) ?? [];
+				handlers.set(
+					eventName,
+					list.filter((h) => h !== handler),
+				);
+			};
+		},
+		registerCommand(
+			name: string,
+			cmd: { description?: string; handler: (args: string, ctx: any) => Promise<void> },
+		) {
+			commands.set(name, cmd);
+		},
+		appendEntry(customType: string, data: unknown) {
+			appendCustomEntry(customType, data);
+		},
+		getActiveTools() {
+			return tools.map((t) => t.name);
+		},
+		getAllTools() {
+			return tools;
+		},
+	};
+
+	const extension = createCodexCompactExtension({
+		configOverride: options.configOverride,
+		now: () => fakeNow++,
+	});
+	extension(pi);
+
+	return {
+		ctx,
+		pi,
+		branchEntries,
+		streamCalls,
+		notifications,
+		statusByKey,
+		compactCalls,
+		appendMessage,
+		appendCustomEntry,
+		setIdle(value: boolean) {
+			idle = value;
+		},
+		async flushCompactions() {
+			while (pendingCompactions.length > 0) {
+				const job = pendingCompactions.shift()!;
+				await job;
+			}
+		},
+		async emitSessionStart() {
+			return await emit("session_start", { type: "session_start", reason: "startup" });
+		},
+		async emitSessionBeforeCompact(args: {
+			reason?: "manual" | "threshold" | "overflow";
+			customInstructions?: string;
+			signal?: AbortSignal;
+		} = {}) {
+			return await emit("session_before_compact", {
+				type: "session_before_compact",
+				preparation: {},
+				branchEntries: [...branchEntries],
+				customInstructions: args.customInstructions,
+				reason: args.reason ?? "manual",
+				willRetry: false,
+				signal: args.signal ?? new AbortController().signal,
+			});
+		},
+		async emitSessionCompact(compactionEntry: SessionEntryLike, reason: "manual" | "threshold" | "overflow" = "manual") {
+			return await emit("session_compact", {
+				type: "session_compact",
+				compactionEntry,
+				fromExtension: true,
+				reason,
+				willRetry: false,
+			});
+		},
+		async emitTurnEnd(args: {
+			message: AssistantLikeMessage;
+			toolResults?: unknown[];
+			outcome?: "completed" | "aborted" | "error";
+			canContinue?: boolean;
+			pendingMessages?: unknown[];
+		}) {
+			const result = await emit("turn_end", {
+				type: "turn_end",
+				turnIndex: 1,
+				message: args.message,
+				toolResults: args.toolResults ?? [],
+				messageEntryId: lastEntryId() ?? "m0",
+				toolResultEntryIds: [],
+				entries: [],
+				continue: false,
+				outcome: args.outcome ?? "completed",
+				context: {
+					contextEntries: [],
+					contextMessages: [],
+					llmMessages: [],
+					pendingMessages: args.pendingMessages ?? [],
+					canContinue: args.canContinue ?? false,
+				},
+			});
+			if (result?.entries) {
+				applyBoundaryDrafts(result.entries);
+			}
+			return result;
+		},
+		async emitAgentBeforeSettle(args: {
+			outcome?: "completed" | "aborted" | "error";
+			pendingMessages?: unknown[];
+		} = {}) {
+			const result = await emit("agent_before_settle", {
+				type: "agent_before_settle",
+				entries: [],
+				continue: false,
+				outcome: args.outcome ?? "completed",
+				context: {
+					contextEntries: [],
+					contextMessages: [],
+					llmMessages: [],
+					pendingMessages: args.pendingMessages ?? [],
+					canContinue: false,
+				},
+			});
+			if (result?.entries) {
+				applyBoundaryDrafts(result.entries);
+			}
+			return result;
+		},
+		async emitModelSelect(nextModel: ModelLike, source: "set" | "cycle" | "restore" = "set") {
+			const previousModel = currentModel;
+			currentModel = nextModel;
+			return await emit("model_select", {
+				type: "model_select",
+				model: nextModel,
+				previousModel,
+				source,
+			});
+		},
+		async emitSessionTree(newEntries: SessionEntryLike[]) {
+			branchEntries.length = 0;
+			branchEntries.push(...newEntries);
+			return await emit("session_tree", {
+				type: "session_tree",
+				newLeafId: lastEntryId(),
+				oldLeafId: null,
+			});
+		},
+		async emitSessionShutdown() {
+			return await emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+		},
+		async runCommand(name: string, args = "") {
+			const cmd = commands.get(name);
+			assert.ok(cmd, `Command ${name} not registered`);
+			await cmd.handler(args, ctx);
+		},
+		cleanup() {
+			rmSync(tempDir, { recursive: true, force: true });
+		},
+	};
+}
+
+describe("pi-codex-compact extension integration", () => {
+	it("1. session_before_compact produces cache-friendly hybrid compaction with user goals and tracked files", async () => {
+		const h = createMockPiHarness({
+			configOverride: {
+				keepRecentTokens: 100,
+				retainedUserMessagesMaxTokens: 2000,
+				cacheFriendlyPrefix: true,
+			},
+		});
+		try {
+			await h.emitSessionStart();
+
+			h.appendMessage({
+				role: "user",
+				content: "Please inspect src/config.ts and update src/index.ts to fix retries.",
+				timestamp: 1,
+			});
+			h.appendMessage({
+				role: "assistant",
+				content: [
+					{ type: "toolCall", id: "tc1", name: "read", arguments: { path: "src/config.ts" } },
+					{ type: "toolCall", id: "tc2", name: "edit", arguments: { path: "src/index.ts" } },
+				],
+				stopReason: "toolUse",
+				usage: makeUsage(4000, 300),
+				timestamp: 2,
+			});
+			h.appendMessage({
+				role: "toolResult",
+				toolCallId: "tc1",
+				toolName: "read",
+				content: [{ type: "text", text: "config contents ".repeat(60) }],
+				timestamp: 3,
+			});
+			h.appendMessage({
+				role: "toolResult",
+				toolCallId: "tc2",
+				toolName: "edit",
+				content: [{ type: "text", text: "edited ok ".repeat(60) }],
+				timestamp: 4,
+			});
+			const recentUser = h.appendMessage({
+				role: "user",
+				content: "Now run tests.",
+				timestamp: 5,
+			});
+			h.appendMessage({
+				role: "assistant",
+				content: [{ type: "text", text: "Running tests." }],
+				stopReason: "stop",
+				usage: makeUsage(5000, 100),
+				timestamp: 6,
+			});
+
+			const result = await h.emitSessionBeforeCompact({ reason: "manual" });
+			assert.ok(result?.compaction);
+			assert.equal(h.streamCalls.length, 1);
+
+			const call = h.streamCalls[0];
+			assert.equal(call.options.toolChoice, "none");
+			assert.equal(call.options.sessionId, "session-test-001");
+			assert.equal(call.context.systemPrompt, "You are Pi, a coding assistant.");
+			assert.equal(call.context.tools?.length, 2);
+
+			const summary: string = result.compaction.summary;
+			assert.match(summary, /<retained-user-goals>/);
+			assert.match(summary, /Please inspect src\/config\.ts and update src\/index\.ts/);
+			assert.match(summary, /<read-files>\nsrc\/config\.ts\n<\/read-files>/);
+			assert.match(summary, /<modified-files>\nsrc\/index\.ts\n<\/modified-files>/);
+			assert.equal(result.compaction.firstKeptEntryId, recentUser.id);
+
+			const details = result.compaction.details as CodexCompactionDetails;
+			assert.equal(details.source, "pi-codex-compact");
+			assert.equal(details.strategy, "same_prefix_cache_friendly");
+			assert.equal(details.triggerPhase, "manual");
+			assert.deepEqual(details.readFiles, ["src/config.ts"]);
+			assert.deepEqual(details.modifiedFiles, ["src/index.ts"]);
+			assert.equal(details.retainedUserGoalCount, 1);
+		} finally {
+			h.cleanup();
+		}
+	});
+
+	it("2. turn_end mid-turn threshold triggers sync compaction via BoundaryResult and advances WindowState", async () => {
+		const h = createMockPiHarness({
+			model: { provider: "openai", id: "gpt-5", contextWindow: 100_000 },
+			configOverride: {
+				autoCompactPercent: 90,
+				hardWindowPercent: 95,
+				keepRecentTokens: 100,
+				asyncEnabled: false,
+			},
+		});
+		try {
+			await h.emitSessionStart();
+
+			h.appendMessage({ role: "user", content: "Initial big goal " + "x".repeat(1200), timestamp: 1 });
+			const assistantMsg: AssistantLikeMessage = {
+				role: "assistant",
+				content: [{ type: "toolCall", id: "tc1", name: "read", arguments: { path: "README.md" } }],
+				stopReason: "toolUse",
+				usage: makeUsage(91_000, 500),
+				timestamp: 2,
+			};
+			h.appendMessage(assistantMsg);
+			const toolResMsg = {
+				role: "toolResult" as const,
+				toolCallId: "tc1",
+				toolName: "read",
+				content: [{ type: "text" as const, text: "readme" }],
+				timestamp: 3,
+			};
+			h.appendMessage(toolResMsg);
+
+			const boundary = await h.emitTurnEnd({
+				message: assistantMsg,
+				toolResults: [toolResMsg],
+			});
+
+			assert.ok(boundary?.entries?.length === 2);
+			assert.equal(boundary.entries[0].type, "compaction");
+			assert.equal(boundary.entries[1].type, "custom");
+			assert.equal(boundary.entries[1].customType, WINDOW_STATE_CUSTOM_TYPE);
+
+			const persistedWindow = boundary.entries[1].data as WindowState;
+			assert.equal(persistedWindow.windowNumber, 1);
+			assert.equal(persistedWindow.prefillBaselineTokens, null);
+
+			const compactionEntry = h.branchEntries.find((e) => e.type === "compaction");
+			assert.ok(compactionEntry);
+			const details = compactionEntry.details as CodexCompactionDetails;
+			assert.equal(details.triggerPhase, "mid_turn");
+			assert.equal(details.windowNumber, 1);
+		} finally {
+			h.cleanup();
+		}
+	});
+
+	it("3. BodyAfterPrefix avoids thrashing after large baseline prefix while hardWindowPercent enforces ceiling", async () => {
+		const h = createMockPiHarness({
+			model: { provider: "openai", id: "gpt-5", contextWindow: 100_000 },
+			configOverride: {
+				scope: "body_after_prefix",
+				autoCompactPercent: 90,
+				bodyAfterPrefixTokenLimit: 20_000,
+				hardWindowPercent: 95,
+				asyncEnabled: false,
+				keepRecentTokens: 100,
+			},
+		});
+		try {
+			await h.emitSessionStart();
+
+			// Turn 1 locks server prefill baseline at 85,000 tokens
+			h.appendMessage({ role: "user", content: "Large prompt " + "a".repeat(1000), timestamp: 1 });
+			const turn1Msg: AssistantLikeMessage = {
+				role: "assistant",
+				content: [{ type: "text", text: "Turn 1 reply" }],
+				stopReason: "stop",
+				usage: makeUsage(85_000, 400),
+				timestamp: 2,
+			};
+			h.appendMessage(turn1Msg);
+			const b1 = await h.emitTurnEnd({ message: turn1Msg, canContinue: true });
+			assert.equal(b1, undefined);
+			assert.equal(h.streamCalls.length, 0);
+
+			// Turn 2: 92,000 tokens (> 90% total, but only +7,000 net growth < 20,000 and < 95,000 hard limit)
+			h.appendMessage({ role: "user", content: "Follow up " + "b".repeat(800), timestamp: 3 });
+			const turn2Msg: AssistantLikeMessage = {
+				role: "assistant",
+				content: [{ type: "text", text: "Turn 2 reply" }],
+				stopReason: "stop",
+				usage: makeUsage(91_600, 400),
+				timestamp: 4,
+			};
+			h.appendMessage(turn2Msg);
+			const b2 = await h.emitTurnEnd({ message: turn2Msg, canContinue: true });
+			assert.equal(b2, undefined, "BodyAfterPrefix should not thrash at 92k when net growth is only 7k");
+			assert.equal(h.streamCalls.length, 0);
+
+			// Turn 3: 96,000 tokens (>= 95% hardWindowPercent ceiling) -> MUST compact!
+			h.appendMessage({ role: "user", content: "Another step " + "c".repeat(800), timestamp: 5 });
+			const turn3Msg: AssistantLikeMessage = {
+				role: "assistant",
+				content: [{ type: "text", text: "Turn 3 reply" }],
+				stopReason: "stop",
+				usage: makeUsage(95_600, 400),
+				timestamp: 6,
+			};
+			h.appendMessage(turn3Msg);
+			const b3 = await h.emitTurnEnd({ message: turn3Msg, canContinue: true });
+			assert.ok(b3?.entries?.some((d: any) => d.type === "compaction"), "Hard ceiling must force compaction");
+			assert.equal(h.streamCalls.length, 1);
+		} finally {
+			h.cleanup();
+		}
+	});
+
+	it("4. Speculative async compaction starts at 75%, runs concurrently, and installs preserving live suffix", async () => {
+		const asyncGate = deferred<AssistantLikeMessage>();
+		const h = createMockPiHarness({
+			model: { provider: "openai", id: "gpt-5", contextWindow: 100_000 },
+			configOverride: {
+				autoCompactPercent: 90,
+				hardWindowPercent: 95,
+				asyncEnabled: true,
+				asyncThresholdPercent: 75,
+				keepRecentTokens: 0, // retain-none at snapshot time so live suffix anchor is crystal clear
+			},
+			onStreamSimple: async () => await asyncGate.promise,
+		});
+		try {
+			await h.emitSessionStart();
+
+			h.appendMessage({ role: "user", content: "Original task", timestamp: 1 });
+			const turn1Msg: AssistantLikeMessage = {
+				role: "assistant",
+				content: [{ type: "text", text: "Working on original task" }],
+				stopReason: "stop",
+				usage: makeUsage(77_000, 400),
+				timestamp: 2,
+			};
+			h.appendMessage(turn1Msg);
+
+			// Turn 1 hits 77.4% (>= 75%, < 90%) -> launches background compaction without blocking
+			const b1 = await h.emitTurnEnd({ message: turn1Msg, canContinue: true });
+			assert.equal(b1, undefined);
+			assert.equal(h.streamCalls.length, 1);
+			assert.match(h.statusByKey.get(STATUS_KEY) ?? "", /bg-compact/);
+
+			// While background compaction is running, a new turn arrives (live suffix!)
+			const liveUser = h.appendMessage({ role: "user", content: "Concurrent live turn", timestamp: 3 });
+			const liveAssistantMsg: AssistantLikeMessage = {
+				role: "assistant",
+				content: [{ type: "text", text: "Live reply during background compaction" }],
+				stopReason: "stop",
+				usage: makeUsage(80_000, 400),
+				timestamp: 4,
+			};
+			h.appendMessage(liveAssistantMsg);
+
+			// Background compaction completes now
+			asyncGate.resolve({
+				role: "assistant",
+				content: [{ type: "text", text: "## Goal\nAsync background summary" }],
+				stopReason: "stop",
+				usage: makeUsage(2000, 200, 1800),
+				timestamp: 5,
+			});
+			// Allow async promise continuation to settle
+			await new Promise((resolve) => setTimeout(resolve, 10));
+			assert.match(h.statusByKey.get(STATUS_KEY) ?? "", /bg-ready/);
+
+			// Next turn_end installs the ready candidate atomically with live suffix preserved!
+			const b2 = await h.emitTurnEnd({ message: liveAssistantMsg, canContinue: true });
+			assert.ok(b2?.entries?.length === 2);
+			const compactionDraft = b2.entries[0];
+			assert.equal(compactionDraft.type, "compaction");
+			assert.equal(compactionDraft.firstKeptEntryId, liveUser.id);
+			assert.equal((compactionDraft.details as CodexCompactionDetails).asyncInstalled, true);
+			assert.equal(h.streamCalls.length, 1, "Must reuse background summary without a second LLM call");
+		} finally {
+			h.cleanup();
+		}
+	});
+
+	it("5. agent_before_settle runs post_turn compaction when idle and above postTurnPercent", async () => {
+		const h = createMockPiHarness({
+			model: { provider: "openai", id: "gpt-5", contextWindow: 100_000 },
+			configOverride: {
+				autoCompactPercent: 90,
+				postTurnPercent: 80,
+				asyncEnabled: false,
+				keepRecentTokens: 100,
+			},
+		});
+		try {
+			await h.emitSessionStart();
+
+			h.appendMessage({ role: "user", content: "Long conversation " + "z".repeat(1200), timestamp: 1 });
+			const assistantMsg: AssistantLikeMessage = {
+				role: "assistant",
+				content: [{ type: "text", text: "All done!" }],
+				stopReason: "stop",
+				usage: makeUsage(82_000, 500),
+				timestamp: 2,
+			};
+			h.appendMessage(assistantMsg);
+
+			// Pending messages present -> agent_before_settle must skip
+			const skipped = await h.emitAgentBeforeSettle({ pendingMessages: [{ role: "user", content: "wait" }] });
+			assert.equal(skipped, undefined);
+			assert.equal(h.streamCalls.length, 0);
+
+			// Idle settlement -> post_turn compaction runs!
+			const settled = await h.emitAgentBeforeSettle();
+			assert.ok(settled?.entries?.length === 2);
+			assert.equal(settled.entries[0].type, "compaction");
+			const details = settled.entries[0].details as CodexCompactionDetails;
+			assert.equal(details.triggerPhase, "post_turn");
+			assert.equal(h.streamCalls.length, 1);
+		} finally {
+			h.cleanup();
+		}
+	});
+
+	it("6. model_select downshift from 1M model to 128k model compacts using the previous 1M model", async () => {
+		const model1M: ModelLike = {
+			provider: "openai",
+			id: "gpt-5-1m",
+			contextWindow: 1_000_000,
+		};
+		const model128k: ModelLike = {
+			provider: "openai",
+			id: "gpt-5-mini-128k",
+			contextWindow: 128_000,
+		};
+
+		const h = createMockPiHarness({
+			model: model1M,
+			configOverride: {
+				autoCompactPercent: 90,
+				modelDownshiftEnabled: true,
+				keepRecentTokens: 100,
+			},
+		});
+		try {
+			await h.emitSessionStart();
+
+			h.appendMessage({ role: "user", content: "Huge codebase analysis " + "k".repeat(1200), timestamp: 1 });
+			h.appendMessage({
+				role: "assistant",
+				content: [{ type: "text", text: "Analyzed 180k tokens of context." }],
+				stopReason: "stop",
+				usage: makeUsage(180_000, 800),
+				timestamp: 2,
+			});
+
+			// Switch from 1M model to 128k model while idle
+			await h.emitModelSelect(model128k, "set");
+			await h.flushCompactions();
+
+			assert.equal(h.compactCalls.length, 1, "model_select downshift should trigger ctx.compact() when idle");
+			assert.equal(h.streamCalls.length, 1);
+			assert.equal(
+				h.streamCalls[0].model.id,
+				"gpt-5-1m",
+				"Downshift compaction must execute on the larger previous model",
+			);
+
+			const compactionEntry = h.branchEntries.find((e) => e.type === "compaction");
+			assert.ok(compactionEntry);
+			const details = compactionEntry.details as CodexCompactionDetails;
+			assert.equal(details.modelKey, "openai/gpt-5-1m");
+		} finally {
+			h.cleanup();
+		}
+	});
+
+	it("7. /codex-compact slash command handles status, toggle, off, on, reset-window, now, config, and help", async () => {
+		const h = createMockPiHarness({
+			model: { provider: "openai", id: "gpt-5", contextWindow: 100_000 },
+			configOverride: {
+				scope: "body_after_prefix",
+				autoCompactPercent: 90,
+				asyncEnabled: false,
+			},
+		});
+		try {
+			await h.emitSessionStart();
+
+			// Record baseline via turn_end
+			h.appendMessage({ role: "user", content: "Hello", timestamp: 1 });
+			const msg: AssistantLikeMessage = {
+				role: "assistant",
+				content: [{ type: "text", text: "Hi" }],
+				stopReason: "stop",
+				usage: makeUsage(25_000, 200),
+				timestamp: 2,
+			};
+			h.appendMessage(msg);
+			await h.emitTurnEnd({ message: msg });
+
+			// status
+			await h.runCommand("codex-compact", "status");
+			assert.match(h.notifications[h.notifications.length - 1].message, /Codex Compact status/);
+			assert.match(h.notifications[h.notifications.length - 1].message, /baseline 25000/);
+
+			// off
+			await h.runCommand("codex-compact", "off");
+			assert.equal(h.statusByKey.get(STATUS_KEY), "compact:off");
+			assert.match(h.notifications[h.notifications.length - 1].message, /disabled/i);
+
+			// While off, session_before_compact yields undefined so Pi built-in fallback applies
+			const bypassed = await h.emitSessionBeforeCompact({ reason: "manual" });
+			assert.equal(bypassed, undefined);
+
+			// on
+			await h.runCommand("codex-compact", "on");
+			assert.match(h.statusByKey.get(STATUS_KEY) ?? "", /^ctx /);
+
+			// toggle -> off, toggle -> on
+			await h.runCommand("codex-compact", "toggle");
+			assert.equal(h.statusByKey.get(STATUS_KEY), "compact:off");
+			await h.runCommand("codex-compact", "toggle");
+			assert.match(h.statusByKey.get(STATUS_KEY) ?? "", /^ctx /);
+
+			// reset-window clears baseline and persists window custom entry
+			await h.runCommand("codex-compact", "reset-window");
+			const windowCustomEntries = h.branchEntries.filter(
+				(e) => e.type === "custom" && e.customType === WINDOW_STATE_CUSTOM_TYPE,
+			);
+			assert.ok(windowCustomEntries.length >= 1);
+			const latestWindow = windowCustomEntries[windowCustomEntries.length - 1].data as WindowState;
+			assert.equal(latestWindow.prefillBaselineTokens, null);
+
+			// now with custom instructions triggers ctx.compact({ customInstructions })
+			await h.runCommand("codex-compact", "now preserve migration notes");
+			assert.equal(h.compactCalls.length, 1);
+			assert.deepEqual(h.compactCalls[0], { customInstructions: "preserve migration notes" });
+			await h.flushCompactions();
+
+			// config & help
+			await h.runCommand("codex-compact", "config");
+			assert.match(h.notifications[h.notifications.length - 1].message, /Config sources:/);
+			await h.runCommand("codex-compact", "help");
+			assert.match(h.notifications[h.notifications.length - 1].message, /Usage: \/codex-compact/);
+
+			// session_tree and session_shutdown execute cleanly
+			await h.emitSessionTree(h.branchEntries.slice(0, 2));
+			await h.emitSessionShutdown();
+		} finally {
+			h.cleanup();
+		}
+	});
+});

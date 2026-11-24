@@ -1,0 +1,29 @@
+{
+  "name": "pi-codex-compact",
+  "version": "0.1.0",
+  "description": "Provider-agnostic Codex-inspired auto-compaction extension for Pi: cache-friendly same-prefix summarization, speculative async compaction, BodyAfterPrefix/PostTurn/ModelDownshift triggers, and hybrid retention.",
+  "type": "module",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "compaction",
+    "context-management"
+  ],
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  },
+  "scripts": {
+    "test": "node --test test/*.test.ts",
+    "smoke": "node scripts/smoke-test.mjs"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-agent-core": "*",
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}

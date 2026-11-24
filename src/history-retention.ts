@@ -1,0 +1,497 @@
+import { estimateActiveContextTokens, estimateMessagesTokens } from "./token-window.ts";
+import type {
+	AgentLikeMessage,
+	BranchSummaryLikeMessage,
+	CompactionSummaryLikeMessage,
+	ContentPart,
+	CustomLikeMessage,
+	HybridRetentionPlan,
+	ProjectedEntryLike,
+	ResolvedModelCompactConfig,
+	RetainedUserGoal,
+	SessionEntryLike,
+	TrackedFileOperations,
+} from "./types.ts";
+
+export const RETAINED_USER_GOALS_OPEN = "<retained-user-goals>";
+export const RETAINED_USER_GOALS_CLOSE = "</retained-user-goals>";
+
+const TRUNCATION_SUFFIX = "\n...[truncated]";
+const MIN_TRUNCATION_BUDGET_TOKENS = 32;
+
+const MODIFIED_TOOL_NAMES = new Set([
+	"write",
+	"edit",
+	"multiedit",
+	"multi_edit",
+	"notebookedit",
+	"notebook_edit",
+	"create_file",
+	"delete_file",
+	"remove_file",
+	"rename_file",
+	"move_file",
+	"apply_patch",
+	"patch",
+]);
+
+const READ_TOOL_NAMES = new Set([
+	"read",
+	"ls",
+	"grep",
+	"find",
+	"glob",
+	"view",
+	"cat",
+	"head",
+	"tail",
+	"list_dir",
+	"search_files",
+	"search",
+]);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parseTimestampMs(value: string | undefined): number {
+	if (typeof value !== "string") return 0;
+	const parsed = Date.parse(value);
+	return Number.isFinite(parsed) ? parsed : 0;
+}
+
+export function isValidCutPointMessage(message: AgentLikeMessage): boolean {
+	switch (message.role) {
+		case "user":
+		case "assistant":
+		case "bashExecution":
+		case "custom":
+		case "branchSummary":
+			return true;
+		case "toolResult":
+		case "system":
+		case "compactionSummary":
+			return false;
+		default:
+			return false;
+	}
+}
+
+export function buildSimpleProjection(
+	branchEntries: readonly SessionEntryLike[],
+): ProjectedEntryLike[] {
+	if (branchEntries.length === 0) {
+		return [];
+	}
+
+	let compactionIdx = -1;
+	for (let i = branchEntries.length - 1; i >= 0; i--) {
+		if (branchEntries[i].type === "compaction") {
+			compactionIdx = i;
+			break;
+		}
+	}
+
+	const contextEntries: SessionEntryLike[] = [];
+	if (compactionIdx >= 0) {
+		const latestCompaction = branchEntries[compactionIdx];
+		contextEntries.push(latestCompaction);
+
+		const firstKeptId = latestCompaction.firstKeptEntryId;
+		if (typeof firstKeptId === "string" && firstKeptId.length > 0 && firstKeptId !== latestCompaction.id) {
+			let firstKeptIdx = -1;
+			for (let i = 0; i < compactionIdx; i++) {
+				if (branchEntries[i].id === firstKeptId) {
+					firstKeptIdx = i;
+					break;
+				}
+			}
+			if (firstKeptIdx >= 0) {
+				for (let i = firstKeptIdx; i < compactionIdx; i++) {
+					const entry = branchEntries[i];
+					if (entry.type === "message" && entry.message?.role === "system") {
+						continue;
+					}
+					contextEntries.push(entry);
+				}
+			}
+		}
+
+		for (let i = compactionIdx + 1; i < branchEntries.length; i++) {
+			contextEntries.push(branchEntries[i]);
+		}
+	} else {
+		for (const entry of branchEntries) {
+			contextEntries.push(entry);
+		}
+	}
+
+	const editsByTarget = new Map<string, { content: unknown } | null>();
+	for (const entry of contextEntries) {
+		if (entry.type === "context_edit" && typeof entry.targetId === "string" && entry.targetId.length > 0) {
+			if (entry.replacement === null) {
+				editsByTarget.set(entry.targetId, null);
+			} else if (isRecord(entry.replacement) && "content" in entry.replacement) {
+				editsByTarget.set(entry.targetId, { content: entry.replacement.content });
+			}
+		}
+	}
+
+	const projected: ProjectedEntryLike[] = [];
+
+	for (let i = 0; i < contextEntries.length; i++) {
+		const entry = contextEntries[i];
+		const hasEdit = editsByTarget.has(entry.id);
+		const edit = editsByTarget.get(entry.id);
+
+		if (hasEdit && edit === null) {
+			projected.push({ sourceEntry: entry, messages: [] });
+			continue;
+		}
+
+		if (entry.type === "compaction") {
+			if (i === 0 && compactionIdx >= 0) {
+				const summaryMsg: CompactionSummaryLikeMessage = {
+					role: "compactionSummary",
+					summary: typeof entry.summary === "string" ? entry.summary : "",
+					tokensBefore: typeof entry.tokensBefore === "number" ? entry.tokensBefore : 0,
+					timestamp: parseTimestampMs(entry.timestamp),
+				};
+				projected.push({ sourceEntry: entry, messages: [summaryMsg] });
+			} else {
+				projected.push({ sourceEntry: entry, messages: [] });
+			}
+			continue;
+		}
+
+		if (entry.type === "message") {
+			if (!entry.message) {
+				projected.push({ sourceEntry: entry, messages: [] });
+				continue;
+			}
+			if (hasEdit && edit) {
+				const replaced = {
+					...entry.message,
+					content: edit.content,
+				} as AgentLikeMessage;
+				projected.push({ sourceEntry: entry, messages: [replaced] });
+			} else {
+				projected.push({ sourceEntry: entry, messages: [entry.message] });
+			}
+			continue;
+		}
+
+		if (entry.type === "custom_message") {
+			const customMsg: CustomLikeMessage = {
+				role: "custom",
+				customType: typeof entry.customType === "string" ? entry.customType : "",
+				content: (hasEdit && edit ? edit.content : (entry.content ?? "")) as string | ContentPart[],
+				display: typeof entry.display === "boolean" ? entry.display : true,
+				...(entry.details !== undefined ? { details: entry.details } : {}),
+				timestamp: parseTimestampMs(entry.timestamp),
+			};
+			projected.push({ sourceEntry: entry, messages: [customMsg] });
+			continue;
+		}
+
+		if (entry.type === "branch_summary") {
+			const branchMsg: BranchSummaryLikeMessage = {
+				role: "branchSummary",
+				summary: typeof entry.summary === "string" ? entry.summary : "",
+				fromId: typeof entry.fromId === "string" ? entry.fromId : null,
+				timestamp: parseTimestampMs(entry.timestamp),
+			};
+			projected.push({ sourceEntry: entry, messages: [branchMsg] });
+			continue;
+		}
+
+		projected.push({ sourceEntry: entry, messages: [] });
+	}
+
+	return projected;
+}
+
+function extractToolPath(args: Record<string, unknown>): string | null {
+	const candidates = [args.path, args.file_path, args.filePath];
+	for (const candidate of candidates) {
+		if (typeof candidate === "string") {
+			const trimmed = candidate.trim();
+			if (trimmed.length > 0) {
+				return trimmed;
+			}
+		}
+	}
+	return null;
+}
+
+export function extractFileOperations(
+	compactedEntries: readonly ProjectedEntryLike[],
+	previousDetails?: unknown,
+): TrackedFileOperations {
+	const readSet = new Set<string>();
+	const modifiedSet = new Set<string>();
+
+	if (isRecord(previousDetails)) {
+		if (Array.isArray(previousDetails.readFiles)) {
+			for (const item of previousDetails.readFiles) {
+				if (typeof item === "string" && item.trim().length > 0) {
+					readSet.add(item.trim());
+				}
+			}
+		}
+		if (Array.isArray(previousDetails.modifiedFiles)) {
+			for (const item of previousDetails.modifiedFiles) {
+				if (typeof item === "string" && item.trim().length > 0) {
+					modifiedSet.add(item.trim());
+				}
+			}
+		}
+	}
+
+	for (const entry of compactedEntries) {
+		for (const message of entry.messages) {
+			if (message.role !== "assistant" || !Array.isArray(message.content)) {
+				continue;
+			}
+			for (const part of message.content) {
+				if (!isRecord(part) || part.type !== "toolCall") {
+					continue;
+				}
+				const toolName = typeof part.name === "string" ? part.name.trim().toLowerCase() : "";
+				const args = isRecord(part.arguments) ? part.arguments : null;
+				if (!toolName || !args) {
+					continue;
+				}
+				const filePath = extractToolPath(args);
+				if (!filePath) {
+					continue;
+				}
+				if (MODIFIED_TOOL_NAMES.has(toolName)) {
+					modifiedSet.add(filePath);
+				} else if (READ_TOOL_NAMES.has(toolName)) {
+					readSet.add(filePath);
+				} else {
+					readSet.add(filePath);
+				}
+			}
+		}
+	}
+
+	const modifiedFiles = Array.from(modifiedSet).sort();
+	const readFiles = Array.from(readSet)
+		.filter((file) => !modifiedSet.has(file))
+		.sort();
+
+	return { readFiles, modifiedFiles };
+}
+
+function extractUserText(content: string | readonly ContentPart[]): string {
+	if (typeof content === "string") {
+		return content.trim();
+	}
+	if (!Array.isArray(content)) {
+		return "";
+	}
+	const parts: string[] = [];
+	for (const part of content) {
+		if (isRecord(part) && part.type === "text" && typeof part.text === "string") {
+			const trimmed = part.text.trim();
+			if (trimmed.length > 0) {
+				parts.push(trimmed);
+			}
+		}
+	}
+	return parts.join("\n").trim();
+}
+
+function isCompactionSummaryWrapper(text: string): boolean {
+	return (
+		text.startsWith(RETAINED_USER_GOALS_OPEN) ||
+		text.startsWith("<compaction-summary>") ||
+		text.startsWith("<summary>")
+	);
+}
+
+export function extractRetainedUserGoals(
+	compactedEntries: readonly ProjectedEntryLike[],
+	maxTokens: number,
+): RetainedUserGoal[] {
+	if (!Number.isFinite(maxTokens) || maxTokens <= 0) {
+		return [];
+	}
+
+	const selected: RetainedUserGoal[] = [];
+	let usedTokens = 0;
+
+	for (let i = compactedEntries.length - 1; i >= 0; i--) {
+		const entry = compactedEntries[i];
+		for (let j = entry.messages.length - 1; j >= 0; j--) {
+			const message = entry.messages[j];
+			if (message.role !== "user") {
+				continue;
+			}
+			const text = extractUserText(message.content);
+			if (text.length === 0 || isCompactionSummaryWrapper(text)) {
+				continue;
+			}
+
+			const estimatedTokens = Math.ceil(text.length / 4);
+			const remainingTokens = maxTokens - usedTokens;
+			if (remainingTokens <= 0) {
+				return selected.reverse();
+			}
+
+			if (estimatedTokens <= remainingTokens) {
+				selected.push({
+					entryId: entry.sourceEntry.id,
+					timestamp: message.timestamp,
+					text,
+					truncated: false,
+				});
+				usedTokens += estimatedTokens;
+			} else {
+				if (remainingTokens >= MIN_TRUNCATION_BUDGET_TOKENS) {
+					const maxTotalChars = Math.floor(remainingTokens * 4);
+					const maxPrefixChars = Math.max(0, maxTotalChars - TRUNCATION_SUFFIX.length);
+					const prefix = text.slice(0, maxPrefixChars).trimEnd();
+					const truncatedText = prefix.length > 0 ? `${prefix}${TRUNCATION_SUFFIX}` : TRUNCATION_SUFFIX.trimStart();
+					selected.push({
+						entryId: entry.sourceEntry.id,
+						timestamp: message.timestamp,
+						text: truncatedText,
+						truncated: true,
+					});
+				}
+				return selected.reverse();
+			}
+		}
+	}
+
+	return selected.reverse();
+}
+
+export function buildHybridRetentionPlan(
+	projectedEntries: readonly ProjectedEntryLike[],
+	branchEntries: readonly SessionEntryLike[],
+	config: ResolvedModelCompactConfig,
+	options?: { keepRecentTokensOverride?: number },
+): HybridRetentionPlan | null {
+	if (projectedEntries.length === 0) {
+		return null;
+	}
+	if (branchEntries.length > 0 && branchEntries[branchEntries.length - 1].type === "compaction") {
+		return null;
+	}
+
+	const firstSource = projectedEntries[0].sourceEntry;
+	const hasActiveCompaction = firstSource.type === "compaction";
+	const boundaryStartIndex = hasActiveCompaction ? 1 : 0;
+	const previousSummary =
+		hasActiveCompaction && typeof firstSource.summary === "string" && firstSource.summary.length > 0
+			? firstSource.summary
+			: undefined;
+	const previousDetails = hasActiveCompaction ? firstSource.details : undefined;
+
+	const keepRecentTokens = options?.keepRecentTokensOverride ?? config.keepRecentTokens;
+
+	let firstKeptIndex: number;
+	let firstKeptEntryId: string | null;
+
+	if (!Number.isFinite(keepRecentTokens) || keepRecentTokens <= 0) {
+		firstKeptIndex = projectedEntries.length;
+		firstKeptEntryId = null;
+	} else {
+		let accumulated = 0;
+		let budgetBoundaryIndex = boundaryStartIndex;
+
+		for (let i = projectedEntries.length - 1; i >= boundaryStartIndex; i--) {
+			const entryTokens = estimateMessagesTokens(projectedEntries[i].messages);
+			if (accumulated + entryTokens > keepRecentTokens) {
+				budgetBoundaryIndex = i + 1;
+				break;
+			}
+			accumulated += entryTokens;
+		}
+
+		let cutIdx = budgetBoundaryIndex;
+		while (cutIdx < projectedEntries.length) {
+			const messages = projectedEntries[cutIdx].messages;
+			if (messages.length > 0 && isValidCutPointMessage(messages[0])) {
+				break;
+			}
+			cutIdx++;
+		}
+
+		firstKeptIndex = cutIdx;
+		firstKeptEntryId =
+			cutIdx < projectedEntries.length ? projectedEntries[cutIdx].sourceEntry.id : null;
+	}
+
+	const compactedEntries = projectedEntries.slice(boundaryStartIndex, firstKeptIndex);
+	const keptEntries = projectedEntries.slice(firstKeptIndex);
+
+	const hasCompactedMessages = compactedEntries.some((entry) => entry.messages.length > 0);
+	if (!hasCompactedMessages && !previousSummary) {
+		return null;
+	}
+
+	const firstKeptMsg =
+		firstKeptIndex < projectedEntries.length ? projectedEntries[firstKeptIndex].messages[0] : undefined;
+	const isSplitTurn =
+		firstKeptMsg?.role === "assistant" &&
+		compactedEntries.some((entry) => entry.messages.some((message) => message.role === "user"));
+
+	const retainedUserGoals = extractRetainedUserGoals(
+		compactedEntries,
+		config.retainedUserMessagesMaxTokens,
+	);
+	const fileOps = extractFileOperations(compactedEntries, previousDetails);
+	const tokensBefore = estimateActiveContextTokens(projectedEntries, branchEntries);
+
+	return {
+		firstKeptEntryId,
+		firstKeptIndex,
+		boundaryStartIndex,
+		...(previousSummary !== undefined ? { previousSummary } : {}),
+		...(previousDetails !== undefined ? { previousDetails } : {}),
+		compactedEntries,
+		keptEntries,
+		isSplitTurn,
+		retainedUserGoals,
+		fileOps,
+		tokensBefore,
+	};
+}
+
+export function formatCompactionSummary(
+	summaryBody: string,
+	plan: Pick<HybridRetentionPlan, "retainedUserGoals" | "fileOps">,
+): string {
+	const sections: string[] = [];
+	const trimmedBody = summaryBody.trim();
+	if (trimmedBody.length > 0) {
+		sections.push(trimmedBody);
+	}
+
+	if (
+		plan.retainedUserGoals.length > 0 &&
+		!trimmedBody.includes(RETAINED_USER_GOALS_OPEN)
+	) {
+		const goalLines = plan.retainedUserGoals.map((goal) => `- ${goal.text}`);
+		sections.push(
+			[RETAINED_USER_GOALS_OPEN, ...goalLines, RETAINED_USER_GOALS_CLOSE].join("\n"),
+		);
+	}
+
+	if (plan.fileOps.readFiles.length > 0 && !trimmedBody.includes("<read-files>")) {
+		sections.push(["<read-files>", ...plan.fileOps.readFiles, "</read-files>"].join("\n"));
+	}
+
+	if (plan.fileOps.modifiedFiles.length > 0 && !trimmedBody.includes("<modified-files>")) {
+		sections.push(
+			["<modified-files>", ...plan.fileOps.modifiedFiles, "</modified-files>"].join("\n"),
+		);
+	}
+
+	return sections.join("\n\n");
+}

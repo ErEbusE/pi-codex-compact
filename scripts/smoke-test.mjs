@@ -1,0 +1,161 @@
+#!/usr/bin/env node
+/**
+ * End-to-end smoke test in a real Pi CLI process:
+ *   1. Verifies ./src/index.ts loads cleanly with zero extension/runtime errors.
+ *   2. Verifies real post-turn auto-compaction executes inside Pi 1.6.0, calls
+ *      ctx.modelRegistry.streamSimple() with same-prefix prompt, and atomically
+ *      persists both a CompactionEntry (source: "pi-codex-compact") and a
+ *      codex-compact-window custom entry into the session JSONL file.
+ */
+
+import { spawn } from "node:child_process";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+
+const extPath = resolve("src/index.ts");
+
+function runPi(args, extraEnv = {}) {
+	return new Promise((resolveRun) => {
+		const child = spawn("pi", args, {
+			cwd: process.cwd(),
+			env: { ...process.env, ...extraEnv },
+			stdio: ["pipe", "pipe", "pipe"],
+		});
+		let stdout = "";
+		let stderr = "";
+		child.stdout.on("data", (d) => (stdout += d.toString()));
+		child.stderr.on("data", (d) => (stderr += d.toString()));
+		const timer = setTimeout(() => {
+			child.kill("SIGTERM");
+			resolveRun({ code: 124, stdout, stderr: stderr + "\nTimed out" });
+		}, 90_000);
+		child.stdin.end();
+		child.on("close", (code) => {
+			clearTimeout(timer);
+			resolveRun({ code: code ?? 1, stdout, stderr });
+		});
+	});
+}
+
+function assertCleanRun(label, res) {
+	const combined = `${res.stdout}\n${res.stderr}`;
+	if (res.code !== 0) {
+		console.error(`[smoke] ${label} FAILED: non-zero exit code ${res.code}`);
+		console.error(combined);
+		process.exit(1);
+	}
+	if (/extension.*error|failed to load extension|SyntaxError|ReferenceError|TypeError/i.test(combined)) {
+		console.error(`[smoke] ${label} FAILED: detected extension/runtime error`);
+		console.error(combined);
+		process.exit(1);
+	}
+}
+
+async function main() {
+	// Check 1: Clean load & normal turn
+	console.log(`[smoke] 1/2 Testing clean load in real pi: ${extPath}`);
+	const loadRes = await runPi([
+		"-p",
+		"--no-session",
+		"--no-extensions",
+		"--no-skills",
+		"--no-prompt-templates",
+		"--no-mcp",
+		"--no-themes",
+		"--no-tools",
+		"-e",
+		extPath,
+		"--provider",
+		"magpie",
+		"--model",
+		"opencode-go/deepseek-v4.1-flash",
+		"--thinking",
+		"high",
+		"Reply with exactly: SMOKE_OK",
+	]);
+	assertCleanRun("load", loadRes);
+	if (!loadRes.stdout.includes("SMOKE_OK")) {
+		console.error("[smoke] 1/2 FAILED: unexpected output", loadRes.stdout);
+		process.exit(1);
+	}
+	console.log("[smoke] 1/2 PASSED: extension loaded cleanly.");
+
+	// Check 2: Real post-turn compaction persisted to a real Pi JSONL session
+	const sessionDir = mkdtempSync(join(tmpdir(), "pi-codex-compact-smoke-"));
+	try {
+		console.log("[smoke] 2/2 Testing real post-turn compaction end-to-end in Pi...");
+		const compactRes = await runPi(
+			[
+				"-p",
+				"--session-dir",
+				sessionDir,
+				"--no-extensions",
+				"--no-skills",
+				"--no-prompt-templates",
+				"--no-mcp",
+				"--no-themes",
+				"--no-tools",
+				"-e",
+				extPath,
+				"--provider",
+				"magpie",
+				"--model",
+				"opencode-go/deepseek-v4.1-flash",
+				"--thinking",
+				"high",
+				"Remember this goal: build a fast Rust CSV parser with zero-copy slicing. Reply with ACK.",
+			],
+			{
+				// Force post-turn compaction to fire on a tiny absolute token limit for real E2E verification
+				PI_CODEX_COMPACT_TOKEN_LIMIT: "100",
+				PI_CODEX_COMPACT_ASYNC: "false",
+				PI_CODEX_COMPACT_KEEP_RECENT_TOKENS: "0",
+				PI_CODEX_COMPACT_USER_GOALS_TOKENS: "2000",
+			},
+		);
+		assertCleanRun("e2e-compact", compactRes);
+
+		const files = readdirSync(sessionDir).filter((f) => f.endsWith(".jsonl"));
+		if (files.length === 0) {
+			console.error("[smoke] 2/2 FAILED: no session JSONL created in", sessionDir);
+			process.exit(1);
+		}
+		const lines = readFileSync(join(sessionDir, files[0]), "utf8")
+			.split(/\r?\n/)
+			.filter(Boolean)
+			.map((line) => JSON.parse(line));
+
+		const compaction = lines.find(
+			(e) => e.type === "compaction" && e.details?.source === "pi-codex-compact",
+		);
+		const windowEntry = lines.find(
+			(e) => e.type === "custom" && e.customType === "codex-compact-window",
+		);
+
+		if (!compaction) {
+			console.error("[smoke] 2/2 FAILED: no pi-codex-compact compaction entry found in session JSONL");
+			console.error("Entry types:", lines.map((l) => l.type));
+			process.exit(1);
+		}
+		if (!windowEntry) {
+			console.error("[smoke] 2/2 FAILED: no codex-compact-window custom entry found in session JSONL");
+			process.exit(1);
+		}
+		if (!String(compaction.summary || "").includes("<retained-user-goals>")) {
+			console.error("[smoke] 2/2 FAILED: compaction summary missing <retained-user-goals>");
+			console.error(compaction.summary);
+			process.exit(1);
+		}
+		console.log(
+			`[smoke] 2/2 PASSED: real compaction persisted (strategy=${compaction.details.strategy}, window=${windowEntry.data?.windowNumber}, goals=${compaction.details.retainedUserGoalCount}).`,
+		);
+	} finally {
+		rmSync(sessionDir, { recursive: true, force: true });
+	}
+}
+
+main().catch((err) => {
+	console.error(err);
+	process.exit(1);
+});

@@ -37,17 +37,12 @@ const MODIFIED_TOOL_NAMES = new Set([
 
 const READ_TOOL_NAMES = new Set([
 	"read",
-	"ls",
-	"grep",
-	"find",
-	"glob",
+	"read_file",
 	"view",
+	"view_file",
 	"cat",
 	"head",
 	"tail",
-	"list_dir",
-	"search_files",
-	"search",
 ]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -366,8 +361,6 @@ export function extractFileOperations(
 					modifiedSet.add(filePath);
 				} else if (READ_TOOL_NAMES.has(toolName)) {
 					readSet.add(filePath);
-				} else {
-					readSet.add(filePath);
 				}
 			}
 		}
@@ -417,14 +410,31 @@ const LOW_SIGNAL_USER_MESSAGES = new Set([
 	"next",
 	"ok",
 	"okay",
+	"yes",
+	"yep",
+	"yeah",
+	"sure",
+	"go",
+	"go ahead",
+	"start",
+	"do it",
+	"sounds good",
+	"lgtm",
 	"继续",
 	"继续工作",
 	"继续做",
 	"继续吧",
 	"继续执行",
+	"可以",
+	"开始",
 	"好的",
 	"好",
+	"好吧",
+	"行",
+	"行吧",
 	"嗯",
+	"没问题",
+	"同意",
 ]);
 
 function normalizeUserGoalKey(text: string): string {

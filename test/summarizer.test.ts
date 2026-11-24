@@ -647,7 +647,7 @@ describe("extractAssistantText", () => {
 // ============================================================================
 
 describe("summarizeForCompaction", () => {
-	it("preserves systemPrompt, tools, sessionId, sets toolChoice: none, and leaves cacheRetention undefined on same-prefix path", async () => {
+	it("preserves systemPrompt, tools, sessionId, omits toolChoice for cache compatibility, and leaves cacheRetention undefined on same-prefix path", async () => {
 		const capturedRequests: SummaryModelRequest[] = [];
 		const activeMessages: AgentLikeMessage[] = [
 			userMsg("Implement feature X", 1),
@@ -682,7 +682,8 @@ describe("summarizeForCompaction", () => {
 		assert.equal(req.systemPrompt, "You are Pi coding agent.");
 		assert.equal(req.tools, BASE_TOOLS);
 		assert.equal(req.sessionId, "sess-123");
-		assert.equal(req.toolChoice, "none");
+		assert.equal(req.toolChoice, undefined);
+		assert.equal("toolChoice" in req, false);
 		assert.equal(req.cacheRetention, undefined);
 		assert.equal(req.reasoning, "medium");
 		assert.equal(req.messages.length, 3);
@@ -741,46 +742,12 @@ describe("summarizeForCompaction", () => {
 		);
 	});
 
-	it("omits toolChoice on tool-less primary path and serialized_fallback, while setting toolChoice: none when tools are non-empty", async () => {
+	it("omits toolChoice on initial same-prefix attempt and retries with toolChoice: none only if model emits toolUse", async () => {
 		const activeMessages: AgentLikeMessage[] = [userMsg("Summarize this", 1)];
 
-		// 1. Primary path with undefined tools -> omits toolChoice
-		const noToolsReqs: SummaryModelRequest[] = [];
-		await summarizeForCompaction({
-			model: BASE_MODEL,
-			systemPrompt: "sys",
-			tools: undefined,
-			activeMessages,
-			messagesToSummarize: activeMessages,
-			config: makeConfig({ cacheFriendlyPrefix: true }),
-			runModel: async (req) => {
-				noToolsReqs.push(req);
-				return assistantTextMsg("## Goal\nNo tools");
-			},
-		});
-		assert.equal(noToolsReqs[0].toolChoice, undefined);
-		assert.equal("toolChoice" in noToolsReqs[0], false);
-
-		// 2. Primary path with empty tools array -> omits toolChoice
-		const emptyToolsReqs: SummaryModelRequest[] = [];
-		await summarizeForCompaction({
-			model: BASE_MODEL,
-			systemPrompt: "sys",
-			tools: [],
-			activeMessages,
-			messagesToSummarize: activeMessages,
-			config: makeConfig({ cacheFriendlyPrefix: true }),
-			runModel: async (req) => {
-				emptyToolsReqs.push(req);
-				return assistantTextMsg("## Goal\nEmpty tools");
-			},
-		});
-		assert.equal(emptyToolsReqs[0].toolChoice, undefined);
-		assert.equal("toolChoice" in emptyToolsReqs[0], false);
-
-		// 3. Primary path with non-empty tools -> sets toolChoice: "none"
-		const withToolsReqs: SummaryModelRequest[] = [];
-		await summarizeForCompaction({
+		// 1. Initial attempt omits toolChoice even when tools are declared (preserves Gemini/Bedrock/Anthropic cache)
+		const happyReqs: SummaryModelRequest[] = [];
+		const happyRes = await summarizeForCompaction({
 			model: BASE_MODEL,
 			systemPrompt: "sys",
 			tools: BASE_TOOLS,
@@ -788,29 +755,70 @@ describe("summarizeForCompaction", () => {
 			messagesToSummarize: activeMessages,
 			config: makeConfig({ cacheFriendlyPrefix: true }),
 			runModel: async (req) => {
-				withToolsReqs.push(req);
-				return assistantTextMsg("## Goal\nWith tools");
+				happyReqs.push(req);
+				return assistantTextMsg("## Goal\nCache hit summary");
 			},
 		});
-		assert.equal(withToolsReqs[0].toolChoice, "none");
+		assert.equal(happyRes.strategy, "same_prefix_cache_friendly");
+		assert.equal(happyReqs.length, 1);
+		assert.equal(happyReqs[0].toolChoice, undefined);
+		assert.equal("toolChoice" in happyReqs[0], false);
 
-		// 4. Serialized fallback -> omits toolChoice
+		// 2. If model disobeys prompt and returns toolUse, retry once with toolChoice: "none"
+		const retryReqs: SummaryModelRequest[] = [];
+		const retryRes = await summarizeForCompaction({
+			model: BASE_MODEL,
+			systemPrompt: "sys",
+			tools: BASE_TOOLS,
+			activeMessages,
+			messagesToSummarize: activeMessages,
+			config: makeConfig({ cacheFriendlyPrefix: true }),
+			runModel: async (req) => {
+				retryReqs.push(req);
+				if (retryReqs.length === 1) {
+					return {
+						role: "assistant",
+						content: [{ type: "toolCall", id: "tc1", name: "read", arguments: { path: "a.ts" } }],
+						stopReason: "toolUse",
+						timestamp: Date.now(),
+					};
+				}
+				return assistantTextMsg("## Goal\nRetried with toolChoice none");
+			},
+		});
+		assert.equal(retryRes.strategy, "same_prefix_cache_friendly");
+		assert.equal(retryReqs.length, 2);
+		assert.equal("toolChoice" in retryReqs[0], false);
+		assert.equal(retryReqs[1].toolChoice, "none");
+
+		// 3. If model still returns toolUse after toolChoice: none, fall back to tool-less serialized_fallback
 		const fallbackReqs: SummaryModelRequest[] = [];
-		await summarizeForCompaction({
+		const fallbackRes = await summarizeForCompaction({
 			model: BASE_MODEL,
 			systemPrompt: "sys",
 			tools: BASE_TOOLS,
 			activeMessages,
 			messagesToSummarize: activeMessages,
-			config: makeConfig({ cacheFriendlyPrefix: false }),
+			config: makeConfig({ cacheFriendlyPrefix: true, fallbackToSerializedTranscript: true }),
 			runModel: async (req) => {
 				fallbackReqs.push(req);
-				return assistantTextMsg("## Goal\nFallback");
+				if (fallbackReqs.length <= 2) {
+					return {
+						role: "assistant",
+						content: [{ type: "toolCall", id: "tc1", name: "read", arguments: { path: "a.ts" } }],
+						stopReason: "toolUse",
+						timestamp: Date.now(),
+					};
+				}
+				return assistantTextMsg("## Goal\nFallback after persistent toolUse");
 			},
 		});
-		assert.equal(fallbackReqs[0].tools, undefined);
-		assert.equal(fallbackReqs[0].toolChoice, undefined);
+		assert.equal(fallbackRes.strategy, "serialized_fallback");
+		assert.equal(fallbackReqs.length, 3);
 		assert.equal("toolChoice" in fallbackReqs[0], false);
+		assert.equal(fallbackReqs[1].toolChoice, "none");
+		assert.equal(fallbackReqs[2].tools, undefined);
+		assert.equal("toolChoice" in fallbackReqs[2], false);
 	});
 
 	it("retries on context overflow by dropping oldest message groups when fallbackToSerializedTranscript is false, always starting with user", async () => {
@@ -1213,10 +1221,10 @@ describe("summarizeForCompaction", () => {
 
 		assert.equal(capturedRequests.length, 1);
 		const req = capturedRequests[0];
-		// Leading system message already carries original prompt + toolsAdded -> omit context.systemPrompt & context.tools
+		// Leading system message already carries original prompt + toolsAdded -> omit context.systemPrompt, context.tools, and toolChoice
 		assert.equal(req.systemPrompt, undefined);
 		assert.equal(req.tools, undefined);
-		assert.equal(req.toolChoice, "none");
+		assert.equal("toolChoice" in req, false);
 		assert.equal(req.messages[0], leadingSystem);
 		assert.equal(req.messages[3], midDeltaSystem);
 		assert.equal(result.cacheReadTokens, 50_000);

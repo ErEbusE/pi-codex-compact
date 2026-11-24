@@ -151,7 +151,8 @@ test("extractFileOperations carries forward previousDetails and classifies read 
 					timestamp: 1,
 					content: [
 						{ type: "toolCall", id: "1", name: "read", arguments: { path: "src/a.ts" } },
-						{ type: "toolCall", id: "2", name: "grep", arguments: { file_path: "src/b.ts" } },
+						{ type: "toolCall", id: "2", name: "view", arguments: { file_path: "src/b.ts" } },
+						{ type: "toolCall", id: "2b", name: "grep", arguments: { path: "src/search-dir" } },
 						{ type: "toolCall", id: "3", name: "write", arguments: { filePath: "src/c.ts" } },
 						{ type: "toolCall", id: "4", name: "edit", arguments: { path: "src/a.ts" } },
 					],
@@ -405,14 +406,17 @@ const [r1, e1, w1] = await Promise.allSettled([
 	assert.deepEqual(ops.modifiedFiles, ["docs/DESIGN.md", "src/summarizer.ts"]);
 });
 
-test("extractRetainedUserGoals filters low-signal continuation pings and deduplicates repeated goals", () => {
+test("extractRetainedUserGoals filters low-signal continuation/confirmation pings and deduplicates repeated goals", () => {
 	const entries: SessionEntryLike[] = [
 		makeMessageEntry("u1", { role: "user", content: "Preserve codename ORION in all docs.", timestamp: 1 }),
 		makeMessageEntry("u2", { role: "user", content: "继续工作", timestamp: 2 }),
 		makeMessageEntry("u3", { role: "user", content: "continue.", timestamp: 3 }),
 		makeMessageEntry("u4", { role: "user", content: "Preserve codename ORION in all docs.", timestamp: 4 }),
 		makeMessageEntry("u5", { role: "user", content: "继续工作，同时补全单测", timestamp: 5 }),
-		makeMessageEntry("u6", { role: "user", content: "继续工作！", timestamp: 6 }),
+		makeMessageEntry("u6", { role: "user", content: "可以", timestamp: 6 }),
+		makeMessageEntry("u7", { role: "user", content: "开始！", timestamp: 7 }),
+		makeMessageEntry("u8", { role: "user", content: "用 pnpm", timestamp: 8 }),
+		makeMessageEntry("u9", { role: "user", content: "开始修复 P0 问题", timestamp: 9 }),
 	];
 
 	const goals = extractRetainedUserGoals(buildSimpleProjection(entries), 1000);
@@ -421,6 +425,8 @@ test("extractRetainedUserGoals filters low-signal continuation pings and dedupli
 		[
 			{ id: "u4", text: "Preserve codename ORION in all docs." },
 			{ id: "u5", text: "继续工作，同时补全单测" },
+			{ id: "u8", text: "用 pnpm" },
+			{ id: "u9", text: "开始修复 P0 问题" },
 		],
 	);
 });

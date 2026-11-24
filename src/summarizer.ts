@@ -994,6 +994,12 @@ export async function summarizeForCompaction(input: SummarizeInput): Promise<Sum
 			preTrimmedToolResults = trimmed.trimmedCount;
 
 			const maxRetries = Math.max(0, input.config.maxOverflowDropRetries);
+			// Omit toolChoice on the initial same-prefix attempt to keep toolConfig/tool_choice
+			// byte-identical to normal turns (Gemini, Bedrock, and Anthropic invalidate prompt
+			// caches when toolChoice changes to "none"). Only enforce toolChoice: "none" if the
+			// model ignores the prompt and actually emits stopReason: "toolUse".
+			let forceNoTools = false;
+			let retriedWithToolChoiceNone = false;
 
 			for (let attempt = 0; attempt <= maxRetries; attempt++) {
 				throwIfAborted(input.signal);
@@ -1009,7 +1015,7 @@ export async function summarizeForCompaction(input: SummarizeInput): Promise<Sum
 					systemPrompt: requestSystemPrompt,
 					tools: requestTools,
 					messages: [...workingMessages, instructionMessage],
-					...(hasDeclaredTools ? { toolChoice: "none" as const } : {}),
+					...(forceNoTools && hasDeclaredTools ? { toolChoice: "none" as const } : {}),
 					sessionId: input.sessionId,
 					cacheRetention: undefined,
 					reasoning: input.thinkingLevel,
@@ -1065,6 +1071,12 @@ export async function summarizeForCompaction(input: SummarizeInput): Promise<Sum
 				}
 
 				if (response.stopReason === "toolUse") {
+					if (hasDeclaredTools && !retriedWithToolChoiceNone) {
+						forceNoTools = true;
+						retriedWithToolChoiceNone = true;
+						attempt--;
+						continue;
+					}
 					primaryError = new Error(
 						"Same-prefix summarization model returned toolUse despite toolChoice: none",
 					);

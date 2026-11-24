@@ -496,7 +496,8 @@ describe("pi-codex-compact extension integration", () => {
 			assert.equal(h.streamCalls.length, 1);
 
 			const call = h.streamCalls[0];
-			assert.equal(call.options.toolChoice, "none");
+			assert.equal(call.options.toolChoice, undefined);
+			assert.equal("toolChoice" in call.options, false);
 			assert.equal(call.options.sessionId, "session-test-001");
 			assert.equal(call.context.systemPrompt, "You are Pi, a coding assistant.");
 			assert.equal(call.context.tools?.length, 2);

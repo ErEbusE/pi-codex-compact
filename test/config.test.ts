@@ -320,6 +320,71 @@ test("loadCodexCompactConfig merges global, project, env, and override layers", 
 	});
 });
 
+test("loadCodexCompactConfig rejects two-stage __proto__ config pollution", () => {
+	withTempDir((root) => {
+		const agentDir = join(root, "agent");
+		const cwd = join(root, "project");
+		mkdirSync(agentDir, { recursive: true });
+		mkdirSync(join(cwd, ".pi"), { recursive: true });
+
+		const poisoned = JSON.parse(
+			'{"__proto__":{"modelOverrides":{"a/b":{"autoCompactPercent":1}}}}',
+		) as unknown;
+		assert.deepEqual(Object.keys(poisoned as object), ["__proto__"]);
+		writeFileSync(join(agentDir, "codex-compact.json"), JSON.stringify(poisoned), "utf8");
+		writeFileSync(
+			join(cwd, ".pi", "codex-compact.json"),
+			JSON.stringify({ modelOverrides: { "x/y": { keepRecentTokens: 5_000 } } }),
+			"utf8",
+		);
+
+		const result = loadCodexCompactConfig({ cwd, agentDir, env: {} });
+
+		assert.equal(({} as Record<string, unknown>).modelOverrides, undefined);
+		assert.equal(Object.prototype.hasOwnProperty.call(Object.prototype, "modelOverrides"), false);
+		assert.equal(Object.prototype.hasOwnProperty.call(result.config.modelOverrides, "a/b"), false);
+		assert.deepEqual(result.config.modelOverrides, {
+			"x/y": { keepRecentTokens: 5_000 },
+		});
+	});
+});
+
+test("loadCodexCompactConfig merges model overrides per model and per field", () => {
+	withTempDir((root) => {
+		const agentDir = join(root, "agent");
+		const cwd = join(root, "project");
+		mkdirSync(agentDir, { recursive: true });
+		mkdirSync(join(cwd, ".pi"), { recursive: true });
+
+		writeFileSync(
+			join(agentDir, "codex-compact.json"),
+			JSON.stringify({
+				modelOverrides: {
+					"openai/gpt-5": { autoCompactPercent: 85, keepRecentTokens: 16_000 },
+				},
+			}),
+			"utf8",
+		);
+		writeFileSync(
+			join(cwd, ".pi", "codex-compact.json"),
+			JSON.stringify({
+				modelOverrides: {
+					"openai/gpt-5": { autoCompactPercent: 80 },
+				},
+			}),
+			"utf8",
+		);
+
+		const result = loadCodexCompactConfig({ cwd, agentDir, env: {} });
+
+		assert.deepEqual(result.warnings, []);
+		assert.deepEqual(result.config.modelOverrides["openai/gpt-5"], {
+			autoCompactPercent: 80,
+			keepRecentTokens: 16_000,
+		});
+	});
+});
+
 test("loadCodexCompactConfig ignores missing files and warns on malformed JSON", () => {
 	withTempDir((root) => {
 		const agentDir = join(root, "agent");
@@ -420,6 +485,39 @@ test("resolveModelCompactConfig applies exact per-model overrides", () => {
 	assert.equal(noModel.modelKey, undefined);
 	assert.equal(noModel.autoCompactPercent, 90);
 	assert.equal("modelOverrides" in noModel, false);
+});
+
+test("resolveModelCompactConfig re-enforces percentage invariants after overrides", () => {
+	const config: CodexCompactConfig = {
+		...DEFAULT_CODEX_COMPACT_CONFIG,
+		autoCompactPercent: 90,
+		hardWindowPercent: 95,
+		asyncThresholdPercent: 75,
+		postTurnPercent: 80,
+		modelOverrides: {
+			"openai/gpt-5": { autoCompactPercent: 98 },
+		},
+	};
+
+	const raised = resolveModelCompactConfig(config, { provider: "openai", id: "gpt-5" });
+	assert.equal(raised.autoCompactPercent, 98);
+	assert.equal(raised.hardWindowPercent, 98);
+	assert.equal(raised.asyncThresholdPercent, 75);
+	assert.equal(raised.postTurnPercent, 80);
+
+	const clamped = resolveModelCompactConfig(
+		{
+			...config,
+			modelOverrides: {
+				"openai/gpt-5": { autoCompactPercent: 70, hardWindowPercent: 99, asyncThresholdPercent: 99 },
+			},
+		},
+		{ provider: "openai", id: "gpt-5" },
+	);
+	assert.equal(clamped.autoCompactPercent, 70);
+	assert.equal(clamped.hardWindowPercent, 99);
+	assert.equal(clamped.asyncThresholdPercent, 70);
+	assert.equal(clamped.postTurnPercent, 80);
 });
 
 test("STATUS_KEY is stable", () => {

@@ -115,6 +115,38 @@ test("restoreWindowStateFromEntries fills lastModel from currentModel if missing
 	assert.deepEqual(restored.lastModel, model);
 });
 
+test("restoreWindowStateFromEntries keeps windowNumber monotonic and ignores stale prefillBaselineTokens", () => {
+	const model = makeModel();
+	const entries: SessionEntryLike[] = [
+		makeEntry("c1", "compaction", {
+			timestamp: "2026-01-02T00:00:00.000Z",
+			summary: "summary 1",
+			firstKeptEntryId: "e1",
+			details: { windowNumber: 2 },
+		}),
+		makeEntry("e_stale", "custom", {
+			customType: WINDOW_STATE_CUSTOM_TYPE,
+			data: {
+				windowNumber: 1,
+				prefillBaselineTokens: 45_000,
+				prefillBaselineSource: "server",
+			},
+		}),
+		makeEntry("c2", "compaction", {
+			timestamp: "2026-01-03T00:00:00.000Z",
+			summary: "summary 2",
+			firstKeptEntryId: "e2",
+			details: { windowNumber: 1 },
+		}),
+	];
+
+	const restored = restoreWindowStateFromEntries(entries, model);
+	assert.equal(restored.windowNumber, 3);
+	assert.equal(restored.prefillBaselineTokens, null);
+	assert.equal(restored.prefillBaselineSource, null);
+	assert.equal(restored.lastCompactionLeafId, "c2");
+});
+
 test("calculateUsageTotalTokens and calculateUsageInputTokens", () => {
 	assert.equal(calculateUsageTotalTokens(undefined), 0);
 	assert.equal(

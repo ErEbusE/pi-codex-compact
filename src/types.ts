@@ -367,7 +367,8 @@ export interface SummaryModelRequest {
 	systemPrompt?: string;
 	tools?: ToolLike[];
 	messages: LlmLikeMessage[];
-	toolChoice: "none";
+	/** Only set when tools are non-empty to avoid HTTP 400 on strict providers. */
+	toolChoice?: "none";
 	sessionId?: string;
 	cacheRetention?: "none" | "short" | "long";
 	reasoning?: string;

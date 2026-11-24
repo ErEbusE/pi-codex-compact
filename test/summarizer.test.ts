@@ -6,6 +6,7 @@ import {
 	UPDATE_SUMMARIZATION_PROMPT,
 	convertAgentMessagesToLlm,
 	dropOldestMessageGroup,
+	estimateRequestOverheadTokens,
 	extractAssistantText,
 	isContextOverflowErrorMessage,
 	preTrimLargeToolResults,
@@ -301,6 +302,41 @@ describe("convertAgentMessagesToLlm", () => {
 		assert.equal((assistantParts[1] as { id: string }).id, "call-1");
 		assert.equal((converted[2] as ToolResultLikeMessage).toolCallId, "call-1");
 	});
+
+	it("drops assistant messages containing only thinking parts or blank text", () => {
+		const u1 = userMsg("Explain the bug", 1);
+		const thinkingOnly: AssistantLikeMessage = {
+			role: "assistant",
+			content: [{ type: "thinking", thinking: "Internal reasoning without visible output" }],
+			timestamp: 2,
+		};
+		const thinkingAndWhitespace: AssistantLikeMessage = {
+			role: "assistant",
+			content: [
+				{ type: "thinking", thinking: "Still thinking" },
+				{ type: "text", text: "   \n\t  " },
+			],
+			timestamp: 3,
+		};
+		const validAssistant: AssistantLikeMessage = {
+			role: "assistant",
+			content: [
+				{ type: "thinking", thinking: "Reasoned answer" },
+				{ type: "text", text: "Here is the root cause." },
+			],
+			timestamp: 4,
+		};
+
+		const converted = convertAgentMessagesToLlm([
+			u1,
+			thinkingOnly,
+			thinkingAndWhitespace,
+			validAssistant,
+		]);
+		assert.equal(converted.length, 2);
+		assert.equal(converted[0], u1);
+		assert.equal(converted[1], validAssistant);
+	});
 });
 
 // ============================================================================
@@ -359,6 +395,67 @@ describe("preTrimLargeToolResults", () => {
 		// Original array not mutated
 		assert.equal((msgs[3] as ToolResultLikeMessage).content[0].text, "B".repeat(4_000));
 	});
+
+	it("accounts for tools + instructionText overhead tokens and never replaces a short toolResult with a longer placeholder", () => {
+		const shortResult = toolResultMsg("c1", "read", "ok", 1);
+		const equalPlaceholderResult = toolResultMsg(
+			"c2",
+			"read",
+			"x".repeat("[Tool output omitted during compaction to fit context window]".length),
+			2,
+		);
+		const largeResult = toolResultMsg("c3", "read", "D".repeat(1_600), 3);
+
+		const msgs: LlmLikeMessage[] = [
+			userMsg("inspect", 0),
+			shortResult,
+			equalPlaceholderResult,
+			largeResult,
+		];
+
+		// Messages alone are ~430 tokens, so with window=1000 reserve=200 (budget=800), no trimming happens without overhead.
+		const withoutOverhead = preTrimLargeToolResults(msgs, 1_000, 200, 10, "sys");
+		assert.equal(withoutOverhead.trimmedCount, 0);
+
+		// Adding large tools + instructionText overhead pushes total over 800-token budget.
+		const largeTools: ToolLike[] = [
+			{
+				name: "complex_tool",
+				description: "T".repeat(1_200),
+				parameters: { type: "object", properties: { payload: { type: "string" } } },
+			},
+		];
+		const instructionText = "I".repeat(1_200);
+		const overheadTokens = estimateRequestOverheadTokens(largeTools, instructionText);
+		assert.ok(overheadTokens >= 600);
+
+		// Both numeric extraOverheadTokens and options object { tools, instructionText } trigger trimming.
+		const withNumericOverhead = preTrimLargeToolResults(
+			msgs,
+			1_000,
+			200,
+			0,
+			"sys",
+			overheadTokens,
+		);
+		assert.equal(withNumericOverhead.trimmedCount, 1);
+		// Short and equal-to-placeholder tool results must NOT be replaced (no negative savings).
+		assert.equal(withNumericOverhead.messages[1], shortResult);
+		assert.equal(withNumericOverhead.messages[2], equalPlaceholderResult);
+		// Large tool result IS replaced.
+		assert.equal(
+			(withNumericOverhead.messages[3] as ToolResultLikeMessage).content[0].text,
+			"[Tool output omitted during compaction to fit context window]",
+		);
+
+		const withOptionsOverhead = preTrimLargeToolResults(msgs, 1_000, 200, 0, "sys", {
+			tools: largeTools,
+			instructionText,
+		});
+		assert.equal(withOptionsOverhead.trimmedCount, 1);
+		assert.equal(withOptionsOverhead.messages[1], shortResult);
+		assert.equal(withOptionsOverhead.messages[2], equalPlaceholderResult);
+	});
 });
 
 // ============================================================================
@@ -407,6 +504,36 @@ describe("dropOldestMessageGroup", () => {
 		assert.equal(dropped.length, 1);
 		assert.equal(dropped[0], u2);
 	});
+
+	it("skips assistant messages after dropping user1 so returned array starts with user2, and returns null if no user remains", () => {
+		const u1 = userMsg("first question", 1);
+		const a1 = assistantTextMsg("first answer", { timestamp: 2 });
+		const u2 = userMsg("second question", 3);
+		const a2 = assistantTextMsg("second answer", { timestamp: 4 });
+
+		const dropped1 = dropOldestMessageGroup([u1, a1, u2, a2]);
+		assert.ok(dropped1 !== null);
+		assert.equal(dropped1.length, 2);
+		assert.equal(dropped1[0], u2);
+		assert.equal(dropped1[0].role, "user");
+		assert.equal(dropped1[1], a2);
+
+		// Also skips assistant(toolCall) + toolResult between u1 and u2
+		const aTool: AssistantLikeMessage = {
+			role: "assistant",
+			content: [{ type: "toolCall", id: "c1", name: "read", arguments: {} }],
+			timestamp: 2,
+		};
+		const tr1 = toolResultMsg("c1", "read", "data", 3);
+		const dropped2 = dropOldestMessageGroup([u1, aTool, tr1, a1, u2]);
+		assert.ok(dropped2 !== null);
+		assert.equal(dropped2.length, 1);
+		assert.equal(dropped2[0], u2);
+
+		// Returns null when no subsequent user message remains
+		assert.equal(dropOldestMessageGroup([u1, a1]), null);
+		assert.equal(dropOldestMessageGroup([u1, aTool, tr1]), null);
+	});
 });
 
 // ============================================================================
@@ -438,6 +565,64 @@ describe("serializeMessagesForFallback", () => {
 		assert.ok(transcript.includes('[Assistant tool calls]: read({"path":"src/app.ts"})'));
 		assert.ok(transcript.includes(`[Tool result (read)]: ${"Z".repeat(20)}`));
 		assert.match(transcript, /truncated 30 chars/);
+	});
+
+	it("truncates massive user/assistant messages (keeping head and tail) and caps massive toolCall arguments", () => {
+		const hugeUser = `START_GOAL: Build feature\n${"U".repeat(15_000)}\nEND_CONSTRAINT: Do not touch src/types.ts`;
+		const hugeAssistant = `ASSISTANT_HEAD\n${"A".repeat(15_000)}\nASSISTANT_TAIL`;
+		const hugeArgs = { content: "X".repeat(5_000), path: "src/huge.ts" };
+
+		const messages: AgentLikeMessage[] = [
+			userMsg(hugeUser, 1),
+			{
+				role: "assistant",
+				content: [
+					{ type: "text", text: hugeAssistant },
+					{ type: "toolCall", id: "c1", name: "write", arguments: hugeArgs },
+				],
+				timestamp: 2,
+			},
+		];
+
+		const transcript = serializeMessagesForFallback(messages);
+		// User message preserves both head and tail constraint and is bounded
+		assert.ok(transcript.includes("START_GOAL: Build feature"));
+		assert.ok(transcript.includes("END_CONSTRAINT: Do not touch src/types.ts"));
+		assert.match(transcript, /\.\.\.\[truncated \d+ chars\]/);
+
+		// Assistant text preserves both head and tail
+		assert.ok(transcript.includes("ASSISTANT_HEAD"));
+		assert.ok(transcript.includes("ASSISTANT_TAIL"));
+
+		// toolCall arguments are capped well below 5,000 chars
+		assert.ok(transcript.includes("[Assistant tool calls]: write("));
+		assert.ok(!transcript.includes("X".repeat(2_000)));
+		assert.ok(transcript.length < 18_000);
+	});
+
+	it("enforces maxTotalChars budget cleanly on extreme transcripts", () => {
+		const messages: AgentLikeMessage[] = [
+			userMsg("INITIAL_GOAL: Ship hardened summarizer", 1),
+		];
+		for (let i = 1; i <= 40; i++) {
+			messages.push(userMsg(`Middle turn ${i}: ${"M".repeat(400)}`, i * 2));
+			messages.push(assistantTextMsg(`Reply ${i}: ${"R".repeat(400)}`, { timestamp: i * 2 + 1 }));
+		}
+		messages.push(userMsg("LATEST_STATUS: Final failing test at line 42", 200));
+
+		const maxTotalChars = 2_000;
+		const bounded = serializeMessagesForFallback(messages, 2_000, maxTotalChars);
+		assert.ok(
+			bounded.length <= maxTotalChars,
+			`Expected length <= ${maxTotalChars}, got ${bounded.length}`,
+		);
+		assert.ok(bounded.includes("INITIAL_GOAL: Ship hardened summarizer"));
+		assert.ok(bounded.includes("LATEST_STATUS: Final failing test at line 42"));
+		assert.match(bounded, /omitted to fit context window/);
+
+		// Even a single oversized message respects a tight maxTotalChars budget
+		const singleBounded = serializeMessagesForFallback([userMsg("S".repeat(5_000))], 2_000, 300);
+		assert.ok(singleBounded.length <= 300);
 	});
 });
 
@@ -556,7 +741,79 @@ describe("summarizeForCompaction", () => {
 		);
 	});
 
-	it("retries on context overflow by dropping oldest message groups while keeping toolCall/toolResult protocol intact", async () => {
+	it("omits toolChoice on tool-less primary path and serialized_fallback, while setting toolChoice: none when tools are non-empty", async () => {
+		const activeMessages: AgentLikeMessage[] = [userMsg("Summarize this", 1)];
+
+		// 1. Primary path with undefined tools -> omits toolChoice
+		const noToolsReqs: SummaryModelRequest[] = [];
+		await summarizeForCompaction({
+			model: BASE_MODEL,
+			systemPrompt: "sys",
+			tools: undefined,
+			activeMessages,
+			messagesToSummarize: activeMessages,
+			config: makeConfig({ cacheFriendlyPrefix: true }),
+			runModel: async (req) => {
+				noToolsReqs.push(req);
+				return assistantTextMsg("## Goal\nNo tools");
+			},
+		});
+		assert.equal(noToolsReqs[0].toolChoice, undefined);
+		assert.equal("toolChoice" in noToolsReqs[0], false);
+
+		// 2. Primary path with empty tools array -> omits toolChoice
+		const emptyToolsReqs: SummaryModelRequest[] = [];
+		await summarizeForCompaction({
+			model: BASE_MODEL,
+			systemPrompt: "sys",
+			tools: [],
+			activeMessages,
+			messagesToSummarize: activeMessages,
+			config: makeConfig({ cacheFriendlyPrefix: true }),
+			runModel: async (req) => {
+				emptyToolsReqs.push(req);
+				return assistantTextMsg("## Goal\nEmpty tools");
+			},
+		});
+		assert.equal(emptyToolsReqs[0].toolChoice, undefined);
+		assert.equal("toolChoice" in emptyToolsReqs[0], false);
+
+		// 3. Primary path with non-empty tools -> sets toolChoice: "none"
+		const withToolsReqs: SummaryModelRequest[] = [];
+		await summarizeForCompaction({
+			model: BASE_MODEL,
+			systemPrompt: "sys",
+			tools: BASE_TOOLS,
+			activeMessages,
+			messagesToSummarize: activeMessages,
+			config: makeConfig({ cacheFriendlyPrefix: true }),
+			runModel: async (req) => {
+				withToolsReqs.push(req);
+				return assistantTextMsg("## Goal\nWith tools");
+			},
+		});
+		assert.equal(withToolsReqs[0].toolChoice, "none");
+
+		// 4. Serialized fallback -> omits toolChoice
+		const fallbackReqs: SummaryModelRequest[] = [];
+		await summarizeForCompaction({
+			model: BASE_MODEL,
+			systemPrompt: "sys",
+			tools: BASE_TOOLS,
+			activeMessages,
+			messagesToSummarize: activeMessages,
+			config: makeConfig({ cacheFriendlyPrefix: false }),
+			runModel: async (req) => {
+				fallbackReqs.push(req);
+				return assistantTextMsg("## Goal\nFallback");
+			},
+		});
+		assert.equal(fallbackReqs[0].tools, undefined);
+		assert.equal(fallbackReqs[0].toolChoice, undefined);
+		assert.equal("toolChoice" in fallbackReqs[0], false);
+	});
+
+	it("retries on context overflow by dropping oldest message groups when fallbackToSerializedTranscript is false, always starting with user", async () => {
 		const attempts: LlmLikeMessage[][] = [];
 
 		const activeMessages: AgentLikeMessage[] = [
@@ -569,6 +826,8 @@ describe("summarizeForCompaction", () => {
 			toolResultMsg("tc-1", "read", "contents of a.ts", 3),
 			userMsg("Turn 2 request", 4),
 			assistantTextMsg("Turn 2 response", { timestamp: 5 }),
+			userMsg("Turn 3 request", 6),
+			assistantTextMsg("Turn 3 response", { timestamp: 7 }),
 		];
 
 		let callCount = 0;
@@ -578,12 +837,15 @@ describe("summarizeForCompaction", () => {
 			tools: BASE_TOOLS,
 			activeMessages,
 			messagesToSummarize: activeMessages,
-			config: makeConfig({ maxOverflowDropRetries: 3 }),
+			config: makeConfig({
+				maxOverflowDropRetries: 3,
+				fallbackToSerializedTranscript: false,
+			}),
 			runModel: async (req) => {
 				attempts.push(req.messages);
 				callCount++;
-				// Verify no attempt ever starts with an orphan toolResult
-				assert.notEqual(req.messages[0].role, "toolResult");
+				// Verify every attempt starts with role === "user" (never assistant or toolResult)
+				assert.equal(req.messages[0].role, "user");
 
 				if (callCount <= 2) {
 					return {
@@ -602,15 +864,75 @@ describe("summarizeForCompaction", () => {
 		assert.equal(result.strategy, "same_prefix_cache_friendly");
 		assert.equal(result.droppedOldestGroups, 2);
 
-		// Attempt 1: 5 active + 1 instruction = 6
-		assert.equal(attempts[0].length, 6);
-		// Attempt 2: dropped user1 -> starts with assistant(tc-1), toolResult(tc-1), user2, assistant2 + instruction = 5
+		// Attempt 1: all 7 active + 1 instruction = 8
+		assert.equal(attempts[0].length, 8);
+		assert.equal(attempts[0][0].content, "Turn 1 request");
+		// Attempt 2: dropped user1 + assistant(tc-1) + toolResult(tc-1) -> starts with user2
 		assert.equal(attempts[1].length, 5);
-		assert.equal(attempts[1][0].role, "assistant");
-		// Attempt 3: dropped assistant(tc-1) AND toolResult(tc-1) together -> starts with user2, assistant2 + instruction = 3
+		assert.equal(attempts[1][0].role, "user");
+		assert.equal(attempts[1][0].content, "Turn 2 request");
+		// Attempt 3: dropped user2 + assistant2 -> starts with user3
 		assert.equal(attempts[2].length, 3);
 		assert.equal(attempts[2][0].role, "user");
-		assert.equal(attempts[2][0].content, "Turn 2 request");
+		assert.equal(attempts[2][0].content, "Turn 3 request");
+	});
+
+	it("switches cleanly to serialized_fallback covering full messagesToSummarize on same-prefix overflow when fallbackToSerializedTranscript is true", async () => {
+		const requests: SummaryModelRequest[] = [];
+
+		const activeMessages: AgentLikeMessage[] = [
+			userMsg("Turn 1 critical requirement: preserve invariant X", 1),
+			{
+				role: "assistant",
+				content: [{ type: "toolCall", id: "tc-1", name: "read", arguments: { path: "a.ts" } }],
+				timestamp: 2,
+			},
+			toolResultMsg("tc-1", "read", "important test failure in a.ts", 3),
+			userMsg("Turn 2 follow-up", 4),
+			assistantTextMsg("Turn 2 reply", { timestamp: 5 }),
+		];
+
+		let callCount = 0;
+		const result = await summarizeForCompaction({
+			model: { ...BASE_MODEL, contextWindow: 8_000 },
+			systemPrompt: "sys",
+			tools: BASE_TOOLS,
+			activeMessages,
+			messagesToSummarize: activeMessages,
+			config: makeConfig({
+				maxOverflowDropRetries: 3,
+				fallbackToSerializedTranscript: true,
+				summaryOutputReserveTokens: 2_000,
+			}),
+			runModel: async (req) => {
+				requests.push(req);
+				callCount++;
+				if (callCount === 1) {
+					return {
+						role: "assistant",
+						content: [],
+						stopReason: "error",
+						errorMessage: "context_length_exceeded: prompt is too long",
+						timestamp: Date.now(),
+					};
+				}
+				return assistantTextMsg("## Goal\nFull summary including Turn 1");
+			},
+		});
+
+		assert.equal(callCount, 2);
+		assert.equal(result.strategy, "serialized_fallback");
+		assert.equal(result.droppedOldestGroups, 0);
+		assert.equal(result.summary, "## Goal\nFull summary including Turn 1");
+
+		// Fallback request omits toolChoice and covers full messagesToSummarize (including Turn 1)
+		const fallbackReq = requests[1];
+		assert.equal(fallbackReq.tools, undefined);
+		assert.equal(fallbackReq.toolChoice, undefined);
+		const fallbackText = String(fallbackReq.messages[0].content);
+		assert.ok(fallbackText.includes("Turn 1 critical requirement: preserve invariant X"));
+		assert.ok(fallbackText.includes("important test failure in a.ts"));
+		assert.ok(fallbackText.includes("Turn 2 follow-up"));
 	});
 
 	it("rejects stopReason: length and empty summaries", async () => {
@@ -771,7 +1093,7 @@ describe("summarizeForCompaction", () => {
 		const fallbackReq = requests[1];
 		assert.equal(fallbackReq.systemPrompt, SERIALIZED_SYSTEM_PROMPT);
 		assert.equal(fallbackReq.tools, undefined);
-		assert.equal(fallbackReq.toolChoice, "none");
+		assert.equal(fallbackReq.toolChoice, undefined);
 		assert.equal(fallbackReq.cacheRetention, "none");
 		assert.equal(fallbackReq.messages.length, 1);
 		const promptText = String(fallbackReq.messages[0].content);

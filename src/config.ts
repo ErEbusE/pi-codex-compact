@@ -47,6 +47,10 @@ function hasOwn(source: ConfigRecord, key: string): boolean {
 	return Object.prototype.hasOwnProperty.call(source, key);
 }
 
+function isReservedKey(key: string): boolean {
+	return key === "__proto__" || key === "constructor" || key === "prototype";
+}
+
 function describeValue(value: unknown): string {
 	if (typeof value === "string") return JSON.stringify(value);
 	if (typeof value === "number" || typeof value === "boolean" || value === null) {
@@ -427,14 +431,44 @@ export function validateConfig(raw: unknown): { config: CodexCompactConfig; warn
 	return { config, warnings };
 }
 
+function mergeModelOverrides(base: unknown, layer: ConfigRecord): ConfigRecord {
+	const merged: ConfigRecord = {};
+	if (isRecord(base)) {
+		for (const [modelKey, rawOverride] of Object.entries(base)) {
+			if (isReservedKey(modelKey) || !isRecord(rawOverride)) continue;
+			const fields: ConfigRecord = {};
+			for (const [field, fieldValue] of Object.entries(rawOverride)) {
+				if (isReservedKey(field)) continue;
+				fields[field] = fieldValue;
+			}
+			merged[modelKey] = fields;
+		}
+	}
+	for (const [modelKey, rawOverride] of Object.entries(layer)) {
+		if (isReservedKey(modelKey)) continue;
+		if (!isRecord(rawOverride)) {
+			merged[modelKey] = rawOverride;
+			continue;
+		}
+		const previous = isRecord(merged[modelKey]) ? merged[modelKey] : {};
+		const fields: ConfigRecord = { ...previous };
+		for (const [field, fieldValue] of Object.entries(rawOverride)) {
+			if (isReservedKey(field) || fieldValue === undefined) continue;
+			fields[field] = fieldValue;
+		}
+		merged[modelKey] = fields;
+	}
+	return merged;
+}
+
 function mergeConfigLayers(base: ConfigRecord, layer: ConfigRecord): ConfigRecord {
 	const merged: ConfigRecord = { ...base };
 	for (const [key, value] of Object.entries(layer)) {
-		if (value === undefined) continue;
+		if (value === undefined || isReservedKey(key)) continue;
 		if (key === "modelOverrides") {
 			if (isRecord(value)) {
-				const previous = isRecord(merged.modelOverrides) ? merged.modelOverrides : {};
-				merged.modelOverrides = { ...previous, ...value };
+				const previous = hasOwn(merged, "modelOverrides") ? merged.modelOverrides : undefined;
+				merged.modelOverrides = mergeModelOverrides(previous, value);
 			} else {
 				merged.modelOverrides = value;
 			}
@@ -654,10 +688,16 @@ export function resolveModelCompactConfig(
 	if (modelKey && hasOwn(modelOverrides, modelKey)) {
 		const override = modelOverrides[modelKey];
 		for (const [key, value] of Object.entries(override)) {
-			if (value !== undefined) {
+			if (value !== undefined && !isReservedKey(key)) {
 				(resolved as unknown as Record<string, unknown>)[key] = value;
 			}
 		}
+	}
+
+	resolved.hardWindowPercent = Math.max(resolved.hardWindowPercent, resolved.autoCompactPercent);
+	resolved.asyncThresholdPercent = Math.min(resolved.asyncThresholdPercent, resolved.autoCompactPercent);
+	if (resolved.postTurnPercent > 0 && resolved.postTurnPercent > resolved.hardWindowPercent) {
+		resolved.postTurnPercent = resolved.hardWindowPercent;
 	}
 
 	return resolved;

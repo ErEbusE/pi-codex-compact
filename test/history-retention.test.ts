@@ -252,3 +252,89 @@ test("formatCompactionSummary appends retained goals and file blocks without dup
 	});
 	assert.equal(secondPass, formatted);
 });
+
+test("buildHybridRetentionPlan returns null after compaction + metadata entries and when compactedEntries has no messages", () => {
+	const u1 = makeMessageEntry("u1", { role: "user", content: "hello", timestamp: 1 });
+	const c1 = makeEntry("c1", "compaction", {
+		summary: "previous summary exists",
+		firstKeptEntryId: "c1",
+		tokensBefore: 1000,
+	});
+	const metaCustom = makeEntry("m1", "custom", {
+		customType: "codex-compact-window",
+		data: { windowNumber: 1 },
+	});
+	const metaUsage = makeEntry("m2", "usage", { data: {} });
+
+	const branchEndedWithMeta = [u1, c1, metaCustom, metaUsage];
+	assert.equal(
+		buildHybridRetentionPlan(
+			buildSimpleProjection(branchEndedWithMeta),
+			branchEndedWithMeta,
+			makeConfig({ keepRecentTokens: 0 }),
+		),
+		null,
+	);
+
+	// Even if a non-metadata entry (e.g., context_edit with no messages) follows compaction,
+	// compactedEntries having zero messages must return null despite previousSummary.
+	const branchWithEmptyCompacted = [
+		u1,
+		c1,
+		makeEntry("ce1", "context_edit", { targetId: "u1", replacement: null }),
+	];
+	assert.equal(
+		buildHybridRetentionPlan(
+			buildSimpleProjection(branchWithEmptyCompacted),
+			branchWithEmptyCompacted,
+			makeConfig({ keepRecentTokens: 100 }),
+		),
+		null,
+	);
+});
+
+test("buildSimpleProjection wraps string context_edit replacements on assistant and toolResult", () => {
+	const entries: SessionEntryLike[] = [
+		makeMessageEntry("a1", {
+			role: "assistant",
+			content: [{ type: "text", text: "original assistant" }],
+			timestamp: 1,
+		}),
+		makeMessageEntry("tr1", {
+			role: "toolResult",
+			toolCallId: "tc1",
+			toolName: "read",
+			content: [{ type: "text", text: "original tool result" }],
+			timestamp: 2,
+		}),
+		makeEntry("e1", "context_edit", {
+			targetId: "a1",
+			replacement: { content: "replaced assistant" },
+		}),
+		makeEntry("e2", "context_edit", {
+			targetId: "tr1",
+			replacement: { content: "replaced tool result" },
+		}),
+	];
+
+	const projected = buildSimpleProjection(entries);
+	assert.deepEqual((projected[0].messages[0] as { content: unknown }).content, [
+		{ type: "text", text: "replaced assistant" },
+	]);
+	assert.deepEqual((projected[1].messages[0] as { content: unknown }).content, [
+		{ type: "text", text: "replaced tool result" },
+	]);
+});
+
+test("formatCompactionSummary still appends blocks when prose mentions opening tag without closing tag", () => {
+	const bodyWithProseMention =
+		"The summary mentions <read-files> and <retained-user-goals> and <modified-files> in prose.";
+	const formatted = formatCompactionSummary(bodyWithProseMention, {
+		retainedUserGoals: [{ entryId: "u1", timestamp: 1, text: "Keep going", truncated: false }],
+		fileOps: { readFiles: ["src/a.ts"], modifiedFiles: ["src/b.ts"] },
+	});
+
+	assert.ok(formatted.includes(`${RETAINED_USER_GOALS_OPEN}\n- Keep going\n${RETAINED_USER_GOALS_CLOSE}`));
+	assert.ok(formatted.includes("<read-files>\nsrc/a.ts\n</read-files>"));
+	assert.ok(formatted.includes("<modified-files>\nsrc/b.ts\n</modified-files>"));
+});

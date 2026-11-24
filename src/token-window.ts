@@ -88,11 +88,18 @@ export function restoreWindowStateFromEntries(
 	currentModel?: ModelSnapshot | null,
 ): WindowState {
 	let state = createInitialWindowState(null);
+	let latestCompactionIdx = -1;
 
-	for (const entry of entries) {
+	for (let i = 0; i < entries.length; i++) {
+		const entry = entries[i];
 		if (entry.type === "custom" && entry.customType === WINDOW_STATE_CUSTOM_TYPE && isRecord(entry.data)) {
 			const data = entry.data;
 			const windowNumber = nonNegativeFinite(data.windowNumber);
+			const incomingWindowNumber = windowNumber !== null ? Math.floor(windowNumber) : null;
+			const isStaleCustomWindow =
+				(incomingWindowNumber !== null && incomingWindowNumber < state.windowNumber) ||
+				(latestCompactionIdx >= 0 && incomingWindowNumber === null);
+
 			const prefillBaselineTokens =
 				data.prefillBaselineTokens === null ? null : nonNegativeFinite(data.prefillBaselineTokens);
 			const hasValidBaselineField =
@@ -120,16 +127,24 @@ export function restoreWindowStateFromEntries(
 						? data.lastCompactionAt
 						: state.lastCompactionAt;
 
-			const nextBaseline = hasValidBaselineField ? prefillBaselineTokens : state.prefillBaselineTokens;
-			const nextSource =
-				nextBaseline === null
+			const nextBaseline = isStaleCustomWindow
+				? state.prefillBaselineTokens
+				: hasValidBaselineField
+					? prefillBaselineTokens
+					: state.prefillBaselineTokens;
+			const nextSource = isStaleCustomWindow
+				? state.prefillBaselineSource
+				: nextBaseline === null
 					? null
 					: hasValidSourceField
 						? parsedSource
 						: state.prefillBaselineSource;
 
 			state = {
-				windowNumber: windowNumber !== null ? Math.floor(windowNumber) : state.windowNumber,
+				windowNumber:
+					incomingWindowNumber !== null
+						? Math.max(state.windowNumber, incomingWindowNumber)
+						: state.windowNumber,
 				prefillBaselineTokens: nextBaseline !== null ? Math.floor(nextBaseline) : null,
 				prefillBaselineSource: nextSource,
 				lastModel: hasValidLastModelField ? parsedLastModel : state.lastModel,
@@ -137,12 +152,17 @@ export function restoreWindowStateFromEntries(
 				lastCompactionAt,
 			};
 		} else if (entry.type === "compaction") {
-			const detailsWindow = isRecord(entry.details)
-				? nonNegativeFinite(entry.details.windowNumber)
-				: null;
+			latestCompactionIdx = i;
+			const rawDetailsWindow = isRecord(entry.details) ? entry.details.windowNumber : undefined;
+			const detailsWindow =
+				typeof rawDetailsWindow === "number" &&
+				Number.isInteger(rawDetailsWindow) &&
+				rawDetailsWindow >= 0
+					? rawDetailsWindow
+					: null;
 			const nextWindowNumber =
 				detailsWindow !== null
-					? Math.max(state.windowNumber, Math.floor(detailsWindow))
+					? Math.max(state.windowNumber + 1, detailsWindow)
 					: state.windowNumber + 1;
 			const parsedTimestamp =
 				typeof entry.timestamp === "string" ? Date.parse(entry.timestamp) : Number.NaN;

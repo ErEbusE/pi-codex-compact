@@ -44,6 +44,45 @@ function isToolResultEntry(entry: SessionEntryLike | undefined): boolean {
 	return entry?.type === "message" && entry.message?.role === "toolResult";
 }
 
+const NON_CONTEXT_ENTRY_TYPES = new Set([
+	"custom",
+	"model_change",
+	"thinking_level_change",
+	"label",
+	"session_info",
+	"usage",
+	"context_edit",
+]);
+
+function isContextProducingEntry(entry: SessionEntryLike | undefined): boolean {
+	return entry !== undefined && !NON_CONTEXT_ENTRY_TYPES.has(entry.type);
+}
+
+function assistantHasMatchingToolCall(
+	entry: SessionEntryLike | undefined,
+	toolCallIds: ReadonlySet<string>,
+): boolean {
+	if (entry?.type !== "message" || entry.message?.role !== "assistant") {
+		return false;
+	}
+	const content = entry.message.content;
+	if (!Array.isArray(content)) {
+		return false;
+	}
+	for (const part of content) {
+		if (
+			part &&
+			typeof part === "object" &&
+			(part as { type?: unknown }).type === "toolCall" &&
+			typeof (part as { id?: unknown }).id === "string" &&
+			toolCallIds.has((part as { id: string }).id)
+		) {
+			return true;
+		}
+	}
+	return false;
+}
+
 /**
  * Validate that a ready background compaction candidate still applies cleanly
  * to the current branch and model, and compute the safe `firstKeptEntryId`
@@ -98,13 +137,30 @@ export function resolveAsyncInstall(
 		}
 	}
 
-	// 4. No compaction entry may have been appended after the snapshot leaf.
+	// 4. No compaction entry may have been appended after the snapshot leaf, and
+	// no live context_edit may target an entry inside the summarized snapshot prefix.
 	const liveSuffix = currentBranchEntries.slice(snapIdx + 1);
 	const liveSuffixEntryCount = liveSuffix.length;
 	if (liveSuffix.some((entry) => entry.type === "compaction")) {
 		return {
 			valid: false,
 			invalidReason: "already_compacted",
+			firstKeptEntryId: null,
+			liveSuffixEntryCount,
+		};
+	}
+	const snapshotIdSet = new Set(snapshot.branchEntryIds);
+	if (
+		liveSuffix.some(
+			(entry) =>
+				entry.type === "context_edit" &&
+				typeof entry.targetId === "string" &&
+				snapshotIdSet.has(entry.targetId),
+		)
+	) {
+		return {
+			valid: false,
+			invalidReason: "snapshot_edited",
 			firstKeptEntryId: null,
 			liveSuffixEntryCount,
 		};
@@ -137,6 +193,52 @@ export function resolveAsyncInstall(
 	// Otherwise (retain-none at snapshot time), anchor firstKeptEntryId at the
 	// start of liveSuffix, walking back if needed to avoid cutting inside a toolResult.
 	let cutIdx = snapIdx + 1;
+
+	if (plannedFirstKeptId === null) {
+		const firstContextOffset = liveSuffix.findIndex((entry) =>
+			isContextProducingEntry(entry),
+		);
+		if (firstContextOffset >= 0 && isToolResultEntry(liveSuffix[firstContextOffset])) {
+			const toolCallIds = new Set<string>();
+			let cursor = snapIdx + 1 + firstContextOffset;
+			let foundAssistant = false;
+
+			while (cursor >= 0) {
+				const entry = currentBranchEntries[cursor];
+				if (entry.type === "compaction") {
+					break;
+				}
+				if (isToolResultEntry(entry)) {
+					const toolCallId = (entry.message as { toolCallId?: unknown } | undefined)?.toolCallId;
+					if (typeof toolCallId === "string") {
+						toolCallIds.add(toolCallId);
+					}
+					cursor--;
+					continue;
+				}
+				if (!isContextProducingEntry(entry)) {
+					cursor--;
+					continue;
+				}
+				foundAssistant =
+					entry.type === "message" &&
+					entry.message?.role === "assistant" &&
+					assistantHasMatchingToolCall(entry, toolCallIds);
+				break;
+			}
+
+			if (!foundAssistant) {
+				return {
+					valid: false,
+					invalidReason: "orphan_tool_result",
+					firstKeptEntryId: null,
+					liveSuffixEntryCount,
+				};
+			}
+			cutIdx = cursor;
+		}
+	}
+
 	while (
 		cutIdx > 0 &&
 		isToolResultEntry(currentBranchEntries[cutIdx]) &&
@@ -308,5 +410,6 @@ export class AsyncCompactor {
 		}
 		this.readyCandidate = null;
 		callback?.("idle");
+		this.lastOnStateChange = undefined;
 	}
 }

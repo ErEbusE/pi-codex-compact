@@ -170,9 +170,14 @@ export function buildSimpleProjection(
 				continue;
 			}
 			if (hasEdit && edit) {
+				const role = entry.message.role;
+				const wrappedContent =
+					(role === "assistant" || role === "toolResult") && typeof edit.content === "string"
+						? [{ type: "text" as const, text: edit.content }]
+						: edit.content;
 				const replaced = {
 					...entry.message,
-					content: edit.content,
+					content: wrappedContent,
 				} as AgentLikeMessage;
 				projected.push({ sourceEntry: entry, messages: [replaced] });
 			} else {
@@ -370,6 +375,15 @@ export function extractRetainedUserGoals(
 	return selected.reverse();
 }
 
+const NON_CONTEXT_METADATA_TYPES = new Set([
+	"custom",
+	"model_change",
+	"thinking_level_change",
+	"label",
+	"session_info",
+	"usage",
+]);
+
 export function buildHybridRetentionPlan(
 	projectedEntries: readonly ProjectedEntryLike[],
 	branchEntries: readonly SessionEntryLike[],
@@ -379,8 +393,15 @@ export function buildHybridRetentionPlan(
 	if (projectedEntries.length === 0) {
 		return null;
 	}
-	if (branchEntries.length > 0 && branchEntries[branchEntries.length - 1].type === "compaction") {
-		return null;
+	for (let i = branchEntries.length - 1; i >= 0; i--) {
+		const type = branchEntries[i].type;
+		if (NON_CONTEXT_METADATA_TYPES.has(type)) {
+			continue;
+		}
+		if (type === "compaction") {
+			return null;
+		}
+		break;
 	}
 
 	const firstSource = projectedEntries[0].sourceEntry;
@@ -431,7 +452,7 @@ export function buildHybridRetentionPlan(
 	const keptEntries = projectedEntries.slice(firstKeptIndex);
 
 	const hasCompactedMessages = compactedEntries.some((entry) => entry.messages.length > 0);
-	if (!hasCompactedMessages && !previousSummary) {
+	if (!hasCompactedMessages) {
 		return null;
 	}
 
@@ -473,21 +494,25 @@ export function formatCompactionSummary(
 		sections.push(trimmedBody);
 	}
 
-	if (
-		plan.retainedUserGoals.length > 0 &&
-		!trimmedBody.includes(RETAINED_USER_GOALS_OPEN)
-	) {
+	const hasRetainedGoalsBlock =
+		trimmedBody.includes(RETAINED_USER_GOALS_OPEN) &&
+		trimmedBody.includes(RETAINED_USER_GOALS_CLOSE);
+	if (plan.retainedUserGoals.length > 0 && !hasRetainedGoalsBlock) {
 		const goalLines = plan.retainedUserGoals.map((goal) => `- ${goal.text}`);
 		sections.push(
 			[RETAINED_USER_GOALS_OPEN, ...goalLines, RETAINED_USER_GOALS_CLOSE].join("\n"),
 		);
 	}
 
-	if (plan.fileOps.readFiles.length > 0 && !trimmedBody.includes("<read-files>")) {
+	const hasReadFilesBlock =
+		trimmedBody.includes("<read-files>") && trimmedBody.includes("</read-files>");
+	if (plan.fileOps.readFiles.length > 0 && !hasReadFilesBlock) {
 		sections.push(["<read-files>", ...plan.fileOps.readFiles, "</read-files>"].join("\n"));
 	}
 
-	if (plan.fileOps.modifiedFiles.length > 0 && !trimmedBody.includes("<modified-files>")) {
+	const hasModifiedFilesBlock =
+		trimmedBody.includes("<modified-files>") && trimmedBody.includes("</modified-files>");
+	if (plan.fileOps.modifiedFiles.length > 0 && !hasModifiedFilesBlock) {
 		sections.push(
 			["<modified-files>", ...plan.fileOps.modifiedFiles, "</modified-files>"].join("\n"),
 		);

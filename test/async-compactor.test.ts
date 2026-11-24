@@ -158,10 +158,22 @@ describe("resolveAsyncInstall", () => {
 		});
 	});
 
-	it("walks back before a leading toolResult in liveSuffix to avoid invalid cut point", () => {
+	it("walks back before a leading toolResult in liveSuffix to avoid an invalid cut point", () => {
 		const snapBranch = [
 			makeMessageEntry("e1", null, "user"),
-			makeMessageEntry("e2", "e1", "assistant"),
+			{
+				type: "message",
+				id: "e2",
+				parentId: "e1",
+				timestamp: "2026-01-01T00:00:01.000Z",
+				message: {
+					role: "assistant" as const,
+					content: [
+						{ type: "toolCall" as const, id: "call_e3", name: "read", arguments: {} },
+					],
+					timestamp: 2,
+				},
+			},
 		];
 		const candidate = makeCandidate(snapBranch, null);
 		const currentBranch = [
@@ -174,6 +186,97 @@ describe("resolveAsyncInstall", () => {
 		assert.equal(res.valid, true);
 		assert.equal(res.firstKeptEntryId, "e2");
 		assert.equal(res.liveSuffixEntryCount, 2);
+	});
+
+	it("invalidates when a live context_edit targets an entry inside the snapshot prefix", () => {
+		const snapBranch = [
+			makeMessageEntry("e1", null, "user"),
+			makeMessageEntry("e2", "e1", "assistant"),
+		];
+		const candidate = makeCandidate(snapBranch, "e2");
+		const currentBranch: SessionEntryLike[] = [
+			...snapBranch,
+			{
+				type: "context_edit",
+				id: "edit1",
+				parentId: "e2",
+				timestamp: "2026-01-01T00:01:00.000Z",
+				targetId: "e1",
+				replacement: { content: "edited" },
+			},
+		];
+
+		const res = resolveAsyncInstall(candidate, currentBranch, "openai/gpt-5");
+		assert.deepEqual(res, {
+			valid: false,
+			invalidReason: "snapshot_edited",
+			firstKeptEntryId: null,
+			liveSuffixEntryCount: 1,
+		});
+	});
+
+	it("walks past metadata and toolResult to the matching assistant on retain-none", () => {
+		const snapBranch = [
+			makeMessageEntry("e1", null, "user"),
+			{
+				type: "message",
+				id: "e2",
+				parentId: "e1",
+				timestamp: "2026-01-01T00:00:01.000Z",
+				message: {
+					role: "assistant" as const,
+					content: [
+						{ type: "toolCall" as const, id: "call_e4", name: "read", arguments: {} },
+					],
+					timestamp: 2,
+				},
+			},
+		];
+		const candidate = makeCandidate(snapBranch, null);
+		const currentBranch: SessionEntryLike[] = [
+			...snapBranch,
+			{
+				type: "custom",
+				id: "meta1",
+				parentId: "e2",
+				timestamp: "2026-01-01T00:00:02.000Z",
+				customType: "notice",
+				data: {},
+			},
+			makeMessageEntry("e4", "meta1", "toolResult"),
+		];
+
+		const res = resolveAsyncInstall(candidate, currentBranch, "openai/gpt-5");
+		assert.deepEqual(res, {
+			valid: true,
+			firstKeptEntryId: "e2",
+			liveSuffixEntryCount: 2,
+		});
+	});
+
+	it("invalidates retain-none live suffix with an orphan toolResult", () => {
+		const snapBranch = [makeMessageEntry("e1", null, "user")];
+		const candidate = makeCandidate(snapBranch, null);
+		const currentBranch: SessionEntryLike[] = [
+			...snapBranch,
+			{
+				type: "custom",
+				id: "meta1",
+				parentId: "e1",
+				timestamp: "2026-01-01T00:00:02.000Z",
+				customType: "notice",
+				data: {},
+			},
+			makeMessageEntry("e4", "meta1", "toolResult"),
+		];
+
+		const res = resolveAsyncInstall(candidate, currentBranch, "openai/gpt-5");
+		assert.deepEqual(res, {
+			valid: false,
+			invalidReason: "orphan_tool_result",
+			firstKeptEntryId: null,
+			liveSuffixEntryCount: 2,
+		});
 	});
 
 	it("preserves planned firstKeptEntryId when live suffix grows after planned suffix", () => {

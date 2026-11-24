@@ -8,6 +8,7 @@ import type {
 	SummarizeResult,
 	SummaryModelRequest,
 	ToolCallContentPart,
+	ToolLike,
 	ToolResultLikeMessage,
 	UserLikeMessage,
 } from "./types.ts";
@@ -105,8 +106,16 @@ const OMITTED_TOOL_OUTPUT_PLACEHOLDER =
 	"[Tool output omitted during compaction to fit context window]";
 
 const DEFAULT_FALLBACK_TOOL_RESULT_MAX_CHARS = 2000;
+const DEFAULT_FALLBACK_MESSAGE_MAX_CHARS = 8000;
+const DEFAULT_FALLBACK_TOOL_CALL_ARGS_MAX_CHARS = 1000;
 const IMAGE_TOKEN_CHAR_EQUIVALENT = 4800; // ~1200 tokens
 const MESSAGE_OVERHEAD_CHARS = 16;
+
+export interface PreTrimOverheadOptions {
+	tools?: readonly ToolLike[];
+	instructionText?: string;
+	extraOverheadTokens?: number;
+}
 
 const UNAMBIGUOUS_OVERFLOW_PATTERNS: readonly RegExp[] = [
 	/context[\s_-]?length[\s_-]?exceeded/i,
@@ -199,6 +208,164 @@ function estimateTotalTokens(messages: readonly LlmLikeMessage[], systemPrompt?:
 		tokens += estimateMessageTokens(message);
 	}
 	return tokens;
+}
+
+/**
+ * Estimates prompt token overhead for tool declarations and the appended
+ * summarization instruction message.
+ */
+export function estimateRequestOverheadTokens(
+	tools?: readonly ToolLike[],
+	instructionText?: string,
+): number {
+	let chars = 0;
+	if (tools && tools.length > 0) {
+		chars += safeJsonStringify(tools).length;
+	}
+	if (instructionText && instructionText.length > 0) {
+		chars += instructionText.length + MESSAGE_OVERHEAD_CHARS;
+	}
+	return Math.ceil(chars / 4);
+}
+
+function resolveExtraOverheadTokens(extra?: number | PreTrimOverheadOptions): number {
+	if (typeof extra === "number") {
+		return Number.isFinite(extra) && extra > 0 ? Math.ceil(extra) : 0;
+	}
+	if (extra && typeof extra === "object") {
+		const explicit =
+			typeof extra.extraOverheadTokens === "number" &&
+			Number.isFinite(extra.extraOverheadTokens) &&
+			extra.extraOverheadTokens > 0
+				? Math.ceil(extra.extraOverheadTokens)
+				: 0;
+		return explicit + estimateRequestOverheadTokens(extra.tools, extra.instructionText);
+	}
+	return 0;
+}
+
+function truncateHeadTail(text: string, maxChars: number): string {
+	const limit = Math.max(0, maxChars);
+	if (text.length <= limit) {
+		return text;
+	}
+	if (limit === 0) {
+		return `...[truncated ${text.length} chars]`;
+	}
+	const estimatedMarkerLen = `\n...[truncated ${text.length} chars]\n`.length;
+	const contentBudget = limit > estimatedMarkerLen + 16 ? limit - estimatedMarkerLen : limit;
+	const headChars = Math.ceil(contentBudget * 0.7);
+	const tailChars = contentBudget - headChars;
+	const omitted = text.length - headChars - tailChars;
+	if (tailChars === 0) {
+		return `${text.slice(0, headChars)}\n...[truncated ${omitted} chars]`;
+	}
+	return `${text.slice(0, headChars)}\n...[truncated ${omitted} chars]\n${text.slice(text.length - tailChars)}`;
+}
+
+function truncateTail(text: string, maxChars: number): string {
+	const limit = Math.max(0, maxChars);
+	if (text.length <= limit) {
+		return text;
+	}
+	const omitted = text.length - limit;
+	return `${text.slice(0, limit)}...[truncated ${omitted} chars]`;
+}
+
+function fitBlocksToTotalChars(blocks: readonly string[], maxTotalChars: number): string {
+	const full = blocks.join("\n\n");
+	if (full.length <= maxTotalChars) {
+		return full;
+	}
+	if (maxTotalChars <= 0) {
+		return "";
+	}
+
+	if (blocks.length === 1) {
+		const truncated = truncateHeadTail(full, maxTotalChars);
+		return truncated.length <= maxTotalChars ? truncated : truncated.slice(0, maxTotalChars);
+	}
+
+	const markerFor = (count: number): string =>
+		`[... ${count} transcript entries omitted to fit context window ...]`;
+	const maxMarkerLen = markerFor(blocks.length).length + 4;
+
+	if (maxTotalChars > maxMarkerLen + 32) {
+		const usableBudget = maxTotalChars - maxMarkerLen;
+		const headBudget = Math.floor(usableBudget * 0.25);
+
+		const headBlocks: string[] = [];
+		let headLen = 0;
+		let headIdx = 0;
+		while (headIdx < blocks.length) {
+			const block = blocks[headIdx];
+			const addedLen = headBlocks.length === 0 ? block.length : block.length + 2;
+			if (headLen + addedLen > headBudget) {
+				break;
+			}
+			headBlocks.push(block);
+			headLen += addedLen;
+			headIdx++;
+		}
+
+		const tailBudget = usableBudget - headLen;
+		const tailBlocks: string[] = [];
+		let tailLen = 0;
+		let tailIdx = blocks.length - 1;
+		while (tailIdx >= headIdx) {
+			const block = blocks[tailIdx];
+			const addedLen = tailBlocks.length === 0 ? block.length : block.length + 2;
+			if (tailLen + addedLen > tailBudget) {
+				break;
+			}
+			tailBlocks.push(block);
+			tailLen += addedLen;
+			tailIdx--;
+		}
+		tailBlocks.reverse();
+
+		const omittedCount = tailIdx - headIdx + 1;
+		if (headBlocks.length > 0 || tailBlocks.length > 0) {
+			const parts: string[] = [];
+			if (headBlocks.length > 0) {
+				parts.push(headBlocks.join("\n\n"));
+			}
+			if (omittedCount > 0) {
+				parts.push(markerFor(omittedCount));
+			}
+			if (tailBlocks.length > 0) {
+				parts.push(tailBlocks.join("\n\n"));
+			}
+			const combined = parts.join("\n\n");
+			if (combined.length <= maxTotalChars) {
+				return combined;
+			}
+		}
+	}
+
+	const truncated = truncateHeadTail(full, maxTotalChars);
+	return truncated.length <= maxTotalChars ? truncated : truncated.slice(0, maxTotalChars);
+}
+
+function computeFallbackTranscriptMaxChars(
+	contextWindow: number,
+	outputReserveTokens: number,
+	previousSummary?: string,
+	customInstructions?: string,
+): number | undefined {
+	if (contextWindow <= 0) {
+		return undefined;
+	}
+	const availableInputTokens = Math.max(256, contextWindow - Math.max(0, outputReserveTokens));
+	const promptSkeleton = buildFallbackPromptText("", previousSummary, customInstructions);
+	const fixedOverheadTokens = Math.ceil(
+		(SERIALIZED_SYSTEM_PROMPT.length + promptSkeleton.length + MESSAGE_OVERHEAD_CHARS) / 4,
+	);
+	const transcriptTokenBudget = Math.max(
+		256,
+		Math.floor((availableInputTokens - fixedOverheadTokens) * 0.85),
+	);
+	return transcriptTokenBudget * 4;
 }
 
 function measureToolResultChars(message: ToolResultLikeMessage): number {
@@ -418,7 +585,7 @@ export function convertAgentMessagesToLlm(messages: readonly AgentLikeMessage[])
 			}
 
 			if (toolCallIds.size === 0) {
-				if (parts.length > 0) {
+				if (hasSubstantiveAssistantContent(parts)) {
 					sanitized.push(current);
 				}
 				continue;
@@ -481,18 +648,21 @@ export function preTrimLargeToolResults(
 	outputReserveTokens: number,
 	maxToolResultChars: number,
 	systemPrompt?: string,
+	extraOverheadTokens?: number | PreTrimOverheadOptions,
 ): { messages: LlmLikeMessage[]; trimmedCount: number } {
 	if (contextWindow <= 0) {
 		return { messages: messages as LlmLikeMessage[], trimmedCount: 0 };
 	}
 
 	const budgetTokens = Math.max(1, contextWindow - Math.max(0, outputReserveTokens));
-	let estimatedTokens = estimateTotalTokens(messages, systemPrompt);
+	let estimatedTokens =
+		estimateTotalTokens(messages, systemPrompt) + resolveExtraOverheadTokens(extraOverheadTokens);
 	if (estimatedTokens <= budgetTokens) {
 		return { messages: messages as LlmLikeMessage[], trimmedCount: 0 };
 	}
 
 	const effectiveMaxChars = Math.max(0, maxToolResultChars);
+	const minCharsToTrim = Math.max(effectiveMaxChars, OMITTED_TOOL_OUTPUT_PLACEHOLDER.length);
 	let cloned: LlmLikeMessage[] | null = null;
 	let trimmedCount = 0;
 
@@ -503,7 +673,7 @@ export function preTrimLargeToolResults(
 		}
 
 		const contentChars = measureToolResultChars(message);
-		if (contentChars <= effectiveMaxChars) {
+		if (contentChars <= minCharsToTrim) {
 			continue;
 		}
 
@@ -532,8 +702,9 @@ export function preTrimLargeToolResults(
 
 /**
  * Drops the oldest message group from the head of the message list while
- * maintaining toolCall/toolResult protocol safety (never leaving an orphan
- * toolResult at index 0). Returns null if no messages would remain.
+ * maintaining toolCall/toolResult and user-first protocol safety (never
+ * leaving an orphan toolResult or assistant message at index 0).
+ * Returns null if no user message would remain.
  */
 export function dropOldestMessageGroup(
 	messages: readonly LlmLikeMessage[],
@@ -559,8 +730,9 @@ export function dropOldestMessageGroup(
 		}
 	}
 
-	// Ensure no leading orphan toolResult ever starts the message list.
-	while (nextIndex < messages.length && messages[nextIndex].role === "toolResult") {
+	// Continue advancing past any leading non-user messages (assistant, toolResult, etc.,
+	// plus their paired toolResults) so index 0 always starts with role === "user".
+	while (nextIndex < messages.length && messages[nextIndex].role !== "user") {
 		nextIndex++;
 	}
 
@@ -578,6 +750,7 @@ export function dropOldestMessageGroup(
 export function serializeMessagesForFallback(
 	messages: readonly AgentLikeMessage[],
 	maxToolResultChars: number = DEFAULT_FALLBACK_TOOL_RESULT_MAX_CHARS,
+	maxTotalChars?: number,
 ): string {
 	const limit = Math.max(0, maxToolResultChars);
 	const blocks: string[] = [];
@@ -590,7 +763,7 @@ export function serializeMessagesForFallback(
 			case "user": {
 				const text = extractTextFromContent(message.content).trim();
 				if (text.length > 0) {
-					blocks.push(`[User]: ${text}`);
+					blocks.push(`[User]: ${truncateHeadTail(text, DEFAULT_FALLBACK_MESSAGE_MAX_CHARS)}`);
 				}
 				break;
 			}
@@ -609,12 +782,20 @@ export function serializeMessagesForFallback(
 							textParts.push(trimmed);
 						}
 					} else if (isToolCallPart(part)) {
-						toolCallParts.push(`${part.name}(${safeJsonStringify(part.arguments ?? {})})`);
+						const serializedArgs = truncateTail(
+							safeJsonStringify(part.arguments ?? {}),
+							DEFAULT_FALLBACK_TOOL_CALL_ARGS_MAX_CHARS,
+						);
+						toolCallParts.push(`${part.name}(${serializedArgs})`);
 					}
 				}
 
 				if (textParts.length > 0) {
-					blocks.push(`[Assistant]: ${textParts.join("\n")}`);
+					const combinedText = truncateHeadTail(
+						textParts.join("\n"),
+						DEFAULT_FALLBACK_MESSAGE_MAX_CHARS,
+					);
+					blocks.push(`[Assistant]: ${combinedText}`);
 				}
 				if (toolCallParts.length > 0) {
 					blocks.push(`[Assistant tool calls]: ${toolCallParts.join("; ")}`);
@@ -634,7 +815,9 @@ export function serializeMessagesForFallback(
 
 			case "bashExecution": {
 				if (!message.excludeFromContext) {
-					blocks.push(`[User]: ${formatBashExecutionText(message, limit)}`);
+					blocks.push(
+						`[User]: ${truncateHeadTail(formatBashExecutionText(message, limit), DEFAULT_FALLBACK_MESSAGE_MAX_CHARS)}`,
+					);
 				}
 				break;
 			}
@@ -642,7 +825,7 @@ export function serializeMessagesForFallback(
 			case "custom": {
 				const text = extractTextFromContent(message.content).trim();
 				if (text.length > 0) {
-					blocks.push(`[User]: ${text}`);
+					blocks.push(`[User]: ${truncateHeadTail(text, DEFAULT_FALLBACK_MESSAGE_MAX_CHARS)}`);
 				}
 				break;
 			}
@@ -650,7 +833,9 @@ export function serializeMessagesForFallback(
 			case "branchSummary": {
 				const text = message.summary.trim();
 				if (text.length > 0) {
-					blocks.push(`[User]: <branch-summary>\n${text}\n</branch-summary>`);
+					blocks.push(
+						`[User]: <branch-summary>\n${truncateHeadTail(text, DEFAULT_FALLBACK_MESSAGE_MAX_CHARS)}\n</branch-summary>`,
+					);
 				}
 				break;
 			}
@@ -658,11 +843,17 @@ export function serializeMessagesForFallback(
 			case "compactionSummary": {
 				const text = message.summary.trim();
 				if (text.length > 0) {
-					blocks.push(`[User]: <compaction-summary>\n${text}\n</compaction-summary>`);
+					blocks.push(
+						`[User]: <compaction-summary>\n${truncateHeadTail(text, DEFAULT_FALLBACK_MESSAGE_MAX_CHARS)}\n</compaction-summary>`,
+					);
 				}
 				break;
 			}
 		}
+	}
+
+	if (typeof maxTotalChars === "number") {
+		return fitBlocksToTotalChars(blocks, maxTotalChars);
 	}
 
 	return blocks.join("\n\n");
@@ -710,17 +901,21 @@ export async function summarizeForCompaction(input: SummarizeInput): Promise<Sum
 	if (input.config.cacheFriendlyPrefix) {
 		const converted = convertAgentMessagesToLlm(input.activeMessages);
 		if (converted.length > 0) {
+			const extraOverheadTokens = estimateRequestOverheadTokens(input.tools, instructionText);
 			const trimmed = preTrimLargeToolResults(
 				converted,
 				input.model.contextWindow,
 				input.config.summaryOutputReserveTokens,
 				input.config.preTrimToolResultMaxChars,
 				input.systemPrompt,
+				extraOverheadTokens,
 			);
 			let workingMessages: LlmLikeMessage[] = trimmed.messages;
 			preTrimmedToolResults = trimmed.trimmedCount;
 
 			const maxRetries = Math.max(0, input.config.maxOverflowDropRetries);
+			const requestTools = input.tools;
+			const hasTools = Boolean(requestTools && requestTools.length > 0);
 
 			for (let attempt = 0; attempt <= maxRetries; attempt++) {
 				throwIfAborted(input.signal);
@@ -734,9 +929,9 @@ export async function summarizeForCompaction(input: SummarizeInput): Promise<Sum
 				const request: SummaryModelRequest = {
 					model: input.model,
 					systemPrompt: input.systemPrompt,
-					tools: input.tools,
+					tools: requestTools,
 					messages: [...workingMessages, instructionMessage],
-					toolChoice: "none",
+					...(hasTools ? { toolChoice: "none" as const } : {}),
 					sessionId: input.sessionId,
 					cacheRetention: undefined,
 					reasoning: input.thinkingLevel,
@@ -751,12 +946,14 @@ export async function summarizeForCompaction(input: SummarizeInput): Promise<Sum
 						throw createAbortError();
 					}
 					const errMsg = err instanceof Error ? err.message : String(err);
-					if (isContextOverflowErrorMessage(errMsg) && attempt < maxRetries) {
-						const dropped = dropOldestMessageGroup(workingMessages);
-						if (dropped !== null) {
-							workingMessages = dropped;
-							droppedOldestGroups++;
-							continue;
+					if (isContextOverflowErrorMessage(errMsg)) {
+						if (!input.config.fallbackToSerializedTranscript && attempt < maxRetries) {
+							const dropped = dropOldestMessageGroup(workingMessages);
+							if (dropped !== null) {
+								workingMessages = dropped;
+								droppedOldestGroups++;
+								continue;
+							}
 						}
 					}
 					primaryError = err instanceof Error ? err : new Error(errMsg);
@@ -773,12 +970,14 @@ export async function summarizeForCompaction(input: SummarizeInput): Promise<Sum
 				}
 
 				if (response.stopReason === "error") {
-					if (isContextOverflowErrorMessage(response.errorMessage) && attempt < maxRetries) {
-						const dropped = dropOldestMessageGroup(workingMessages);
-						if (dropped !== null) {
-							workingMessages = dropped;
-							droppedOldestGroups++;
-							continue;
+					if (isContextOverflowErrorMessage(response.errorMessage)) {
+						if (!input.config.fallbackToSerializedTranscript && attempt < maxRetries) {
+							const dropped = dropOldestMessageGroup(workingMessages);
+							if (dropped !== null) {
+								workingMessages = dropped;
+								droppedOldestGroups++;
+								continue;
+							}
 						}
 					}
 					primaryError = new Error(
@@ -797,6 +996,11 @@ export async function summarizeForCompaction(input: SummarizeInput): Promise<Sum
 				const summaryText = extractAssistantText(response);
 				if (summaryText.length === 0) {
 					primaryError = new Error("Same-prefix summarization model returned an empty summary");
+					break;
+				}
+
+				// Never silently commit a summary that dropped oldest history when serialized fallback is enabled.
+				if (droppedOldestGroups > 0 && input.config.fallbackToSerializedTranscript) {
 					break;
 				}
 
@@ -825,7 +1029,17 @@ export async function summarizeForCompaction(input: SummarizeInput): Promise<Sum
 
 	const fallbackSource =
 		input.messagesToSummarize.length > 0 ? input.messagesToSummarize : input.activeMessages;
-	const serializedTranscript = serializeMessagesForFallback(fallbackSource);
+	const fallbackMaxChars = computeFallbackTranscriptMaxChars(
+		input.model.contextWindow,
+		input.config.summaryOutputReserveTokens,
+		input.previousSummary,
+		input.customInstructions,
+	);
+	const serializedTranscript = serializeMessagesForFallback(
+		fallbackSource,
+		DEFAULT_FALLBACK_TOOL_RESULT_MAX_CHARS,
+		fallbackMaxChars,
+	);
 	const fallbackPrompt = buildFallbackPromptText(
 		serializedTranscript,
 		input.previousSummary,
@@ -843,7 +1057,6 @@ export async function summarizeForCompaction(input: SummarizeInput): Promise<Sum
 				timestamp: Date.now(),
 			},
 		],
-		toolChoice: "none",
 		sessionId: input.sessionId,
 		cacheRetention: "none",
 		reasoning: input.thinkingLevel,
@@ -875,7 +1088,7 @@ export async function summarizeForCompaction(input: SummarizeInput): Promise<Sum
 	}
 
 	if (fallbackResponse.stopReason === "toolUse") {
-		throw new Error("Fallback summarization model returned toolUse despite toolChoice: none");
+		throw new Error("Fallback summarization model returned toolUse unexpectedly");
 	}
 
 	const fallbackSummary = extractAssistantText(fallbackResponse);

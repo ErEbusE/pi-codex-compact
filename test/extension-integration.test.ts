@@ -83,6 +83,7 @@ function createMockPiHarness(options: {
 
 	let fakeNow = 1_700_000_000_000;
 	const pendingCompactions: Promise<void>[] = [];
+	let nextCompactError: Error | null = null;
 
 	function nextId(prefix = "e"): string {
 		idSeq++;
@@ -217,8 +218,17 @@ function createMockPiHarness(options: {
 				};
 			},
 		},
-		compact(compactOptions?: { customInstructions?: string }) {
+		compact(compactOptions?: {
+			customInstructions?: string;
+			onError?: (error: unknown) => void;
+		}) {
 			compactCalls.push(compactOptions);
+			if (nextCompactError) {
+				const error = nextCompactError;
+				nextCompactError = null;
+				compactOptions?.onError?.(error);
+				return;
+			}
 			const job = (async () => {
 				const controller = new AbortController();
 				const beforeResult = await emit("session_before_compact", {
@@ -305,6 +315,9 @@ function createMockPiHarness(options: {
 		appendCustomEntry,
 		setIdle(value: boolean) {
 			idle = value;
+		},
+		failNextCompact(error: Error) {
+			nextCompactError = error;
 		},
 		async flushCompactions() {
 			while (pendingCompactions.length > 0) {
@@ -856,6 +869,211 @@ describe("pi-codex-compact extension integration", () => {
 			// session_tree and session_shutdown execute cleanly
 			await h.emitSessionTree(h.branchEntries.slice(0, 2));
 			await h.emitSessionShutdown();
+		} finally {
+			h.cleanup();
+		}
+	});
+
+	it("8. model_select downshift compact failure resets pending state so manual compaction uses the current model", async () => {
+		const model1M: ModelLike = {
+			provider: "openai",
+			id: "gpt-5-1m",
+			contextWindow: 1_000_000,
+		};
+		const model128k: ModelLike = {
+			provider: "openai",
+			id: "gpt-5-mini-128k",
+			contextWindow: 128_000,
+		};
+		const h = createMockPiHarness({
+			model: model1M,
+			configOverride: {
+				autoCompactPercent: 90,
+				modelDownshiftEnabled: true,
+				keepRecentTokens: 100,
+			},
+		});
+		try {
+			await h.emitSessionStart();
+			h.appendMessage({ role: "user", content: "Huge task " + "k".repeat(1200), timestamp: 1 });
+			h.appendMessage({
+				role: "assistant",
+				content: [{ type: "text", text: "Large context loaded." }],
+				stopReason: "stop",
+				usage: makeUsage(180_000, 800),
+				timestamp: 2,
+			});
+
+			h.failNextCompact(new Error("compact failed"));
+			await h.emitModelSelect(model128k, "set");
+			assert.equal(h.compactCalls.length, 1);
+			assert.equal(h.streamCalls.length, 0);
+			assert.equal(h.branchEntries.some((e) => e.type === "compaction"), false);
+
+			// Pending downshift flag was reset by onError, so a manual /compact uses the
+			// current (small) model instead of the stale larger downshift model.
+			await h.runCommand("codex-compact", "now");
+			assert.equal(h.compactCalls.length, 2);
+			await h.flushCompactions();
+			assert.equal(h.streamCalls.length, 1);
+			assert.equal(h.streamCalls[0].model.id, model128k.id);
+		} finally {
+			h.cleanup();
+		}
+	});
+
+	it("9. model_select downshift summarizes with the old model while respecting the new model retention budget", async () => {
+		const model1M: ModelLike = {
+			provider: "openai",
+			id: "gpt-5-1m",
+			contextWindow: 1_000_000,
+		};
+		const model128k: ModelLike = {
+			provider: "openai",
+			id: "gpt-5-mini-128k",
+			contextWindow: 128_000,
+		};
+		const h = createMockPiHarness({
+			model: model1M,
+			configOverride: {
+				autoCompactPercent: 90,
+				modelDownshiftEnabled: true,
+				// Larger than 40% of the 128k target window (51,200 tokens).
+				keepRecentTokens: 60_000,
+			},
+		});
+		try {
+			await h.emitSessionStart();
+			h.appendMessage({ role: "user", content: "Initial goal", timestamp: 1 });
+			const bigUsers: SessionEntryLike[] = [];
+			for (let i = 0; i < 4; i++) {
+				bigUsers.push(
+					h.appendMessage({
+						role: "user",
+						content: `Step ${i} ` + "x".repeat(75_000),
+						timestamp: 2 + i,
+					}),
+				);
+			}
+			h.appendMessage({
+				role: "assistant",
+				content: [{ type: "text", text: "Final analysis " + "y".repeat(1000) }],
+				stopReason: "stop",
+				usage: makeUsage(180_000, 800),
+				timestamp: 6,
+			});
+
+			await h.emitModelSelect(model128k, "set");
+			await h.flushCompactions();
+
+			assert.equal(h.streamCalls.length, 1);
+			assert.equal(
+				h.streamCalls[0].model.id,
+				model1M.id,
+				"Summary generation must use the larger previous model",
+			);
+			const compactionEntry = h.branchEntries.find((e) => e.type === "compaction");
+			assert.ok(compactionEntry);
+			assert.equal(
+				compactionEntry.firstKeptEntryId,
+				bigUsers[2].id,
+				"Retention must be clamped to 40% of the smaller target window",
+			);
+		} finally {
+			h.cleanup();
+		}
+	});
+
+	it("10. agent_before_settle discards a stale in-flight async result when session_tree fires mid-wait", async () => {
+		const asyncGate = deferred<AssistantLikeMessage>();
+		const h = createMockPiHarness({
+			model: { provider: "openai", id: "gpt-5", contextWindow: 100_000 },
+			configOverride: {
+				autoCompactPercent: 90,
+				hardWindowPercent: 95,
+				postTurnPercent: 75,
+				asyncEnabled: true,
+				asyncThresholdPercent: 75,
+				keepRecentTokens: 0,
+			},
+			onStreamSimple: async () => await asyncGate.promise,
+		});
+		try {
+			await h.emitSessionStart();
+			h.appendMessage({ role: "user", content: "Original long task", timestamp: 1 });
+			const turnMsg: AssistantLikeMessage = {
+				role: "assistant",
+				content: [{ type: "text", text: "Working on original task" }],
+				stopReason: "stop",
+				usage: makeUsage(77_000, 400),
+				timestamp: 2,
+			};
+			h.appendMessage(turnMsg);
+
+			const b1 = await h.emitTurnEnd({ message: turnMsg, canContinue: true });
+			assert.equal(b1, undefined);
+			assert.equal(h.streamCalls.length, 1);
+
+			const settlePromise = h.emitAgentBeforeSettle();
+			await Promise.resolve();
+
+			const newBranch: SessionEntryLike[] = [
+				{
+					type: "message",
+					id: "new1",
+					parentId: null,
+					timestamp: "2026-01-01T00:10:00.000Z",
+					message: { role: "user", content: "New branch", timestamp: 10 },
+				},
+			];
+			await h.emitSessionTree(newBranch);
+
+			asyncGate.resolve({
+				role: "assistant",
+				content: [{ type: "text", text: "## Goal\nStale async summary" }],
+				stopReason: "stop",
+				usage: makeUsage(1000, 100),
+				timestamp: 11,
+			});
+			const settled = await settlePromise;
+			assert.equal(settled, undefined);
+			assert.equal(
+				h.branchEntries.some((e) => e.type === "compaction"),
+				false,
+				"Stale compaction must never be installed onto the new branch",
+			);
+		} finally {
+			h.cleanup();
+		}
+	});
+
+	it("11. normalizes thinkingLevel off and omits toolChoice for tool-less requests", async () => {
+		const h = createMockPiHarness({
+			model: { provider: "openai", id: "gpt-5", contextWindow: 100_000 },
+			configOverride: {
+				cacheFriendlyPrefix: false,
+				keepRecentTokens: 0,
+			},
+		});
+		try {
+			await h.emitSessionStart();
+			h.ctx.thinkingLevel = "off";
+			h.appendMessage({ role: "user", content: "Task " + "z".repeat(1200), timestamp: 1 });
+			h.appendMessage({
+				role: "assistant",
+				content: [{ type: "text", text: "Done" }],
+				stopReason: "stop",
+				usage: makeUsage(50_000, 100),
+				timestamp: 2,
+			});
+
+			const result = await h.emitSessionBeforeCompact({ reason: "manual" });
+			assert.ok(result?.compaction);
+			assert.equal(h.streamCalls.length, 1);
+			const call = h.streamCalls[0];
+			assert.equal(call.options.reasoning, undefined);
+			assert.equal(call.context.tools, undefined);
+			assert.equal("toolChoice" in call.options, false);
 		} finally {
 			h.cleanup();
 		}

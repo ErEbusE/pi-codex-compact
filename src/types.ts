@@ -103,6 +103,8 @@ export interface BashExecutionLikeMessage {
 	cancelled?: boolean;
 	truncated?: boolean;
 	fullOutputPath?: string;
+	/** Why the full output could not be saved, when it was truncated. */
+	fullOutputError?: string;
 	excludeFromContext?: boolean;
 	timestamp: number;
 }

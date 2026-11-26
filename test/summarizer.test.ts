@@ -148,6 +148,8 @@ describe("isContextOverflowErrorMessage", () => {
 			"Your request exceeds the context window of this model.",
 			"The input token count exceeds the maximum number of tokens allowed (1048576).",
 			"Error 413: request_too_large",
+			"request-too-large",
+			"Request too large",
 			"Too many tokens in request payload",
 			"Input is too long for requested model",
 			"Request exceeds the available context size of 32768",
@@ -172,6 +174,9 @@ describe("isContextOverflowErrorMessage", () => {
 			"Rate limit exceeded: too many requests per minute (RPM)",
 			"Rate limit reached on tokens per minute (TPM): exceeds the maximum allowed",
 			"HTTP 503 Service Unavailable",
+			"plugin_request_too_large",
+			"my_request_too_large_error",
+			"request_too_large_v2",
 		];
 
 		for (const msg of nonOverflowMessages) {
@@ -231,11 +236,196 @@ describe("convertAgentMessagesToLlm", () => {
 		const converted = convertAgentMessagesToLlm(messages);
 		assert.equal(converted.length, 4);
 		assert.ok(converted.every((m) => m.role === "user"));
-		assert.match(String(converted[0].content), /npm test/);
-		assert.match(String(converted[0].content), /3 passed/);
-		assert.equal(converted[1].content, "Custom context note");
-		assert.match(String(converted[2].content), /Branch explored option A/);
-		assert.match(String(converted[3].content), /Ship compaction/);
+		assert.deepEqual(converted[0].content, [
+			{ type: "text", text: "Ran `npm test`\n```\n3 passed\n```" },
+		]);
+		assert.deepEqual(converted[1].content, [{ type: "text", text: "Custom context note" }]);
+		assert.deepEqual(converted[2].content, [
+			{
+				type: "text",
+				text: "The following is a summary of a branch that this conversation came back from:\n\n<summary>\nBranch explored option A</summary>",
+			},
+		]);
+		assert.deepEqual(converted[3].content, [
+			{
+				type: "text",
+				text: "The conversation history before this point was compacted into the following summary:\n\n<summary>\n## Goal\nShip compaction\n</summary>",
+			},
+		]);
+	});
+
+	it("matches Pi v1.6.1 convertToLlm & bashExecutionToText parity across all variants", () => {
+		const arrayContent = [
+			{ type: "text", text: "Custom array part" },
+			{ type: "image", data: "base64data", mimeType: "image/png" },
+		];
+		const messages: AgentLikeMessage[] = [
+			{
+				role: "bashExecution",
+				command: "echo hi",
+				output: "hi",
+				exitCode: 0,
+				timestamp: 1,
+			},
+			{
+				role: "bashExecution",
+				command: "true",
+				output: "",
+				exitCode: 0,
+				timestamp: 2,
+			},
+			{
+				role: "bashExecution",
+				command: "false",
+				output: "",
+				exitCode: 1,
+				timestamp: 3,
+			},
+			{
+				role: "bashExecution",
+				command: "sleep 10",
+				output: "partial",
+				exitCode: 130,
+				cancelled: true,
+				timestamp: 4,
+			},
+			{
+				role: "bashExecution",
+				command: "cat big.log",
+				output: "head...",
+				exitCode: 0,
+				truncated: true,
+				fullOutputPath: "/tmp/pi-bash-123.log",
+				timestamp: 5,
+			},
+			{
+				role: "bashExecution",
+				command: "cat big.log",
+				output: "head...",
+				exitCode: 0,
+				truncated: true,
+				fullOutputError: "ENOSPC: no space left on device",
+				timestamp: 6,
+			},
+			{
+				role: "bashExecution",
+				command: "cat big.log",
+				output: "head...",
+				exitCode: 0,
+				truncated: true,
+				timestamp: 7,
+			},
+			{
+				role: "custom",
+				customType: "str-note",
+				content: "String custom note",
+				display: true,
+				timestamp: 8,
+			},
+			{
+				role: "custom",
+				customType: "arr-note",
+				content: arrayContent,
+				display: true,
+				timestamp: 9,
+			},
+			{
+				role: "branchSummary",
+				summary: "Investigated auth bug",
+				fromId: "leaf-1",
+				timestamp: 10,
+			},
+			{
+				role: "compactionSummary",
+				summary: "## Goal\nFinish migration",
+				tokensBefore: 12_000,
+				timestamp: 11,
+			},
+		];
+
+		const converted = convertAgentMessagesToLlm(messages);
+		assert.equal(converted.length, 11);
+
+		assert.deepEqual(converted[0], {
+			role: "user",
+			content: [{ type: "text", text: "Ran `echo hi`\n```\nhi\n```" }],
+			timestamp: 1,
+		});
+		assert.deepEqual(converted[1], {
+			role: "user",
+			content: [{ type: "text", text: "Ran `true`\n(no output)" }],
+			timestamp: 2,
+		});
+		assert.deepEqual(converted[2], {
+			role: "user",
+			content: [{ type: "text", text: "Ran `false`\n(no output)\n\nCommand exited with code 1" }],
+			timestamp: 3,
+		});
+		assert.deepEqual(converted[3], {
+			role: "user",
+			content: [{ type: "text", text: "Ran `sleep 10`\n```\npartial\n```\n\n(command cancelled)" }],
+			timestamp: 4,
+		});
+		assert.deepEqual(converted[4], {
+			role: "user",
+			content: [
+				{
+					type: "text",
+					text: "Ran `cat big.log`\n```\nhead...\n```\n\n[Output truncated. Full output: /tmp/pi-bash-123.log]",
+				},
+			],
+			timestamp: 5,
+		});
+		assert.deepEqual(converted[5], {
+			role: "user",
+			content: [
+				{
+					type: "text",
+					text: "Ran `cat big.log`\n```\nhead...\n```\n\n[Output truncated. Could not save the full output: ENOSPC: no space left on device]",
+				},
+			],
+			timestamp: 6,
+		});
+		assert.deepEqual(converted[6], {
+			role: "user",
+			content: [
+				{
+					type: "text",
+					text: "Ran `cat big.log`\n```\nhead...\n```\n\n[Output truncated]",
+				},
+			],
+			timestamp: 7,
+		});
+		assert.deepEqual(converted[7], {
+			role: "user",
+			content: [{ type: "text", text: "String custom note" }],
+			timestamp: 8,
+		});
+		assert.deepEqual(converted[8], {
+			role: "user",
+			content: arrayContent,
+			timestamp: 9,
+		});
+		assert.deepEqual(converted[9], {
+			role: "user",
+			content: [
+				{
+					type: "text",
+					text: "The following is a summary of a branch that this conversation came back from:\n\n<summary>\nInvestigated auth bug</summary>",
+				},
+			],
+			timestamp: 10,
+		});
+		assert.deepEqual(converted[10], {
+			role: "user",
+			content: [
+				{
+					type: "text",
+					text: "The conversation history before this point was compacted into the following summary:\n\n<summary>\n## Goal\nFinish migration\n</summary>",
+				},
+			],
+			timestamp: 11,
+		});
 	});
 
 	it("preserves valid user/assistant/toolResult prefix faithfully for cache hits", () => {
@@ -623,6 +813,30 @@ describe("serializeMessagesForFallback", () => {
 		// Even a single oversized message respects a tight maxTotalChars budget
 		const singleBounded = serializeMessagesForFallback([userMsg("S".repeat(5_000))], 2_000, 300);
 		assert.ok(singleBounded.length <= 300);
+	});
+
+	it("preserves fullOutputError on truncated bashExecution without fullOutputPath", () => {
+		const messages: AgentLikeMessage[] = [
+			{
+				role: "bashExecution",
+				command: "cat huge.bin",
+				output: "X".repeat(100),
+				exitCode: 1,
+				truncated: true,
+				fullOutputError: "EACCES: permission denied",
+				timestamp: 1,
+			},
+		];
+
+		const transcript = serializeMessagesForFallback(messages, 20);
+		assert.ok(transcript.includes("[User]: Ran `cat huge.bin`"));
+		assert.ok(transcript.includes(`\`\`\`\n${"X".repeat(20)}\n...[truncated 80 chars]\n\`\`\``));
+		assert.ok(transcript.includes("Command exited with code 1"));
+		assert.ok(
+			transcript.includes(
+				"[Output truncated. Could not save the full output: EACCES: permission denied]",
+			),
+		);
 	});
 });
 

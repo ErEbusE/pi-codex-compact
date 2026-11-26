@@ -127,7 +127,7 @@ const UNAMBIGUOUS_OVERFLOW_PATTERNS: readonly RegExp[] = [
 	/prompt\s+(?:is\s+)?too\s+long/i,
 	/input\s+(?:is\s+)?too\s+long/i,
 	/input\s+token(?:s|\s+count)?\s+exceed/i,
-	/request[\s_-]?too[\s_-]?large/i,
+	/(?<![a-z0-9_])request[\s_-]?too[\s_-]?large(?![a-z0-9_])/i,
 	/max(?:imum)?[\s_-]?prompt[\s_-]?(?:tokens|length)/i,
 	/reduce\s+(?:the\s+length\s+of\s+(?:the\s+)?messages|your\s+prompt)/i,
 	/input\s+length\s+and\s+max_tokens\s+exceed/i,
@@ -399,25 +399,44 @@ function measureToolResultChars(message: ToolResultLikeMessage): number {
 	return chars;
 }
 
-function formatBashExecutionText(message: BashExecutionLikeMessage, maxOutputChars?: number): string {
-	const lines: string[] = [`Ran \`${message.command}\``];
+/** What a truncated bash execution says about its full output: where it is, or why it could not be saved. */
+function formatBashTruncationNote(
+	message: Pick<BashExecutionLikeMessage, "fullOutputPath" | "fullOutputError">,
+): string {
+	if (message.fullOutputPath) {
+		return `Output truncated. Full output: ${message.fullOutputPath}`;
+	}
+	if (message.fullOutputError) {
+		return `Output truncated. Could not save the full output: ${message.fullOutputError}`;
+	}
+	return "Output truncated";
+}
+
+function formatBashExecutionText(
+	message: BashExecutionLikeMessage,
+	maxOutputChars?: number,
+): string {
+	let text = `Ran \`${message.command}\`\n`;
 	if (message.output) {
-		if (typeof maxOutputChars === "number" && message.output.length > maxOutputChars) {
-			const omitted = message.output.length - maxOutputChars;
-			lines.push(`${message.output.slice(0, maxOutputChars)}\n...[truncated ${omitted} chars]`);
-		} else {
-			lines.push(message.output);
+		let output = message.output;
+		if (typeof maxOutputChars === "number" && output.length > maxOutputChars) {
+			const limit = Math.max(0, maxOutputChars);
+			const omitted = output.length - limit;
+			output = `${output.slice(0, limit)}\n...[truncated ${omitted} chars]`;
 		}
+		text += `\`\`\`\n${output}\n\`\`\``;
+	} else {
+		text += "(no output)";
 	}
 	if (message.cancelled) {
-		lines.push("(command cancelled)");
-	} else if (typeof message.exitCode === "number" && message.exitCode !== 0) {
-		lines.push(`(exit code ${message.exitCode})`);
+		text += "\n\n(command cancelled)";
+	} else if (message.exitCode !== null && message.exitCode !== undefined && message.exitCode !== 0) {
+		text += `\n\nCommand exited with code ${message.exitCode}`;
 	}
-	if (message.truncated && message.fullOutputPath) {
-		lines.push(`(output truncated; full output at ${message.fullOutputPath})`);
+	if (message.truncated) {
+		text += `\n\n[${formatBashTruncationNote(message)}]`;
 	}
-	return lines.join("\n");
+	return text;
 }
 
 function extractTextFromContent(content: string | readonly ContentPart[]): string {
@@ -573,7 +592,7 @@ export function convertAgentMessagesToLlm(
 				if (!message.excludeFromContext) {
 					raw.push({
 						role: "user",
-						content: formatBashExecutionText(message),
+						content: [{ type: "text", text: formatBashExecutionText(message) }],
 						timestamp: message.timestamp,
 					});
 				}
@@ -581,21 +600,34 @@ export function convertAgentMessagesToLlm(
 			case "custom":
 				raw.push({
 					role: "user",
-					content: message.content,
+					content:
+						typeof message.content === "string"
+							? [{ type: "text", text: message.content }]
+							: message.content,
 					timestamp: message.timestamp,
 				});
 				break;
 			case "branchSummary":
 				raw.push({
 					role: "user",
-					content: `The following is a summary of a previous conversation branch:\n\n<summary>\n${message.summary}\n</summary>`,
+					content: [
+						{
+							type: "text",
+							text: `The following is a summary of a branch that this conversation came back from:\n\n<summary>\n${message.summary}</summary>`,
+						},
+					],
 					timestamp: message.timestamp,
 				});
 				break;
 			case "compactionSummary":
 				raw.push({
 					role: "user",
-					content: `The conversation history before this point was compacted into the following summary:\n\n<summary>\n${message.summary}\n</summary>`,
+					content: [
+						{
+							type: "text",
+							text: `The conversation history before this point was compacted into the following summary:\n\n<summary>\n${message.summary}\n</summary>`,
+						},
+					],
 					timestamp: message.timestamp,
 				});
 				break;

@@ -1,3 +1,17 @@
+<!--
+Project: pi-codex-compact (ORION)
+Reviewed Commit: 405e114091ac18de2913112f3671cf7b131020a9 (405e114)
+Reviewer Model: gemini-4-hydrogen (thinking: high)
+Reviewed Date: 2026-11-25
+Status: Archived (baseline review; findings addressed in 6e339d8)
+-->
+
+> **Reviewed Repository State:** `405e114` (`405e114091ac18de2913112f3671cf7b131020a9`)  
+> **Model:** `gemini-4-hydrogen` (`high`)  
+> **Status:** Archived (baseline findings addressed in `6e339d8`)
+
+---
+
 ### 1. 总体评价
 
 `pi-codex-compact` 整体架构分层清晰，将窗口状态机、混合保留规划、同前缀总结、异步后台压缩与 Pi 宿主桥接较好地解耦，且在核心纯函数路径上具备较好的防御性（如原型污染过滤、单飞 generation 校验）。但在**与 Pi 1.6.0 真实运行时的交互边界、多厂商 LLM 协议兼容性、以及并发状态转换**上存在数个会直接导致 **HTTP 400、重复无意义压缩、甚至分支状态污染** 的严重缺陷；同时现有集成测试的 Mock 过于理想化，掩盖了上述真实故障路径。

@@ -1,4 +1,17 @@
- 
+<!--
+Project: pi-codex-compact (ORION)
+Reviewed Commit: 405e114091ac18de2913112f3671cf7b131020a9 (405e114)
+Reviewer Model: gpt-6.2-astra (thinking: high)
+Reviewed Date: 2026-11-25
+Status: Archived (baseline review; findings addressed in 6e339d8)
+-->
+
+> **Reviewed Repository State:** `405e114` (`405e114091ac18de2913112f3671cf7b131020a9`)  
+> **Model:** `gpt-6.2-astra` (`high`)  
+> **Status:** Archived (baseline findings addressed in `6e339d8`)
+
+---
+
 **1. 总体评价**
 
 **评分：5/10，不建议按默认配置发布。** 最严重的问题是摘要覆盖范围与实际移出上下文的范围不一致：一次“成功”的压缩就可能让后续 agent 看不到关键工具结果，而不是显式失败。后台任务自身有代际保护，但这个保护没有覆盖等待候选的事件处理器，也没有覆盖同步摘要到提交之间的状态变化。本报告基于题附全部 8 个源码文件进行只读审计；当前没有文件读取或执行工具，未能独立读取 `test/`、`docs/DESIGN.md` 或 Pi 1.6.0 上游，也未运行所述 75 个测试，因此下文将源码可证的缺陷与必须通过宿主验证的风险分开。

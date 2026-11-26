@@ -1,3 +1,17 @@
+<!--
+Project: pi-codex-compact (ORION)
+Reviewed Commit: 405e114091ac18de2913112f3671cf7b131020a9 (405e114)
+Reviewer Model: deepseek-v4.1-flash (thinking: high)
+Reviewed Date: 2026-11-25
+Status: Archived (baseline review; findings addressed in 6e339d8)
+-->
+
+> **Reviewed Repository State:** `405e114` (`405e114091ac18de2913112f3671cf7b131020a9`)  
+> **Model:** `deepseek-v4.1-flash` (`high`)  
+> **Status:** Archived (baseline findings addressed in `6e339d8`)
+
+---
+
 # pi-codex-compact 独立代码审计报告
 
 > **评审覆盖度声明（必须先读）**：本次附带的源码在 `src/token-window.ts` 第 204 行处被截断（提示 `Showing lines 1-1367 of 4778`）。因此 `history-retention.ts`、`summarizer.ts`、`async-compactor.ts`、`ui-status.ts`、`index.ts` 以及全部测试文件 **未实际进入我的上下文**。我无法为这些文件虚构行号，也不会伪造结论。下述 P0/P1 分为两类：

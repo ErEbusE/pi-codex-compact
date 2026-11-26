@@ -1144,7 +1144,6 @@ describe("pi-codex-compact extension integration", () => {
 			assert.deepEqual(initialRegister.payload, {
 				id: CUSTOM_FOOTER_ITEM_ID,
 				statusKey: STATUS_KEY,
-				slot: "stats",
 				replaces: "context",
 				color: "dim",
 				source: CUSTOM_FOOTER_SOURCE,
@@ -1229,7 +1228,6 @@ describe("pi-codex-compact extension integration", () => {
 			assert.deepEqual(lateRegister?.payload, {
 				id: CUSTOM_FOOTER_ITEM_ID,
 				statusKey: STATUS_KEY,
-				slot: "stats",
 				replaces: "context",
 				color: "error",
 				source: CUSTOM_FOOTER_SOURCE,

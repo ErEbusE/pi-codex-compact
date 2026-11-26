@@ -55,7 +55,7 @@
 | `src/summarizer.ts` | 缓存友好同前缀请求构造、Pi v1.6.1 兼容消息转换、事前大工具输出裁剪、上下文溢出识别、成组去头重试、增量更新 Prompt、截断/空响应/toolUse 校验、序列化文本兜底（`convertAgentMessagesToLlm`、`preTrimLargeToolResults`、`dropOldestMessageGroup`、`serializeMessagesForFallback`、`isContextOverflowErrorMessage`、`summarizeForCompaction`） | 仅 `./types.ts` |
 | `src/async-compactor.ts` | 后台单飞异步压缩生命周期、`AbortController` 管理、去重/取代/等待、分支与 live suffix 一致性校验（`AsyncCompactor`、`resolveAsyncInstall`） | 仅 `./types.ts` |
 | `src/ui-status.ts` | TUI 状态栏格式化（统一格式 `7.6%/1.0M (auto 0)` 与阈值着色 `resolveStatusBarColor`）、`pi-custom-footer` 事件常量、详细报告格式化、`/codex-compact` 命令参数解析（`status` / `now` / `toggle` / `on` / `off` / `config` / `reset-window` / `help`） | 仅 `./types.ts` |
-| `src/index.ts` | Pi Extension 入口与适配器层：导出工厂 `createCodexCompactExtension(deps?)` 与默认实例，绑定 9 个生命周期钩子、`/codex-compact` 命令与可选 `pi-custom-footer` 零依赖事件桥接（`replaces: "context"`，未安装时自动回退原生 `setStatus`），桥接 `ctx.modelRegistry.streamSimple` 与会话条目持久化 | 仅内部 `./*.ts`（采用结构化类型，零 `@earendil-works/*` 导入） |
+| `src/index.ts` | Pi Extension 入口与适配器层：导出工厂 `createCodexCompactExtension(deps?)` 与默认实例，绑定 9 个生命周期钩子、`/codex-compact` 命令与可选 `pi-custom-footer` 零依赖事件桥接（`replaces: "context"` 且不硬编码 `slot` 以自动跟随 `context` 跨槽移动与排序，未安装时自动回退原生 `setStatus`），桥接 `ctx.modelRegistry.streamSimple` 与会话条目持久化 | 仅内部 `./*.ts`（采用结构化类型，零 `@earendil-works/*` 导入） |
 
 **依赖方向约束**：`types.ts` 位于最底层；`config` / `token-window` / `summarizer` / `async-compactor` / `ui-status` 互不循环依赖；`history-retention` 单向复用 `token-window` 的估算函数；`index.ts` 作为唯一装配层汇总所有核心模块。
 
@@ -68,7 +68,7 @@
 1. **`session_start`**
    - 递增 `sessionEpoch`，调用 `loadCodexCompactConfig({ cwd, override })` 加载合并配置并记录 sources/warnings；
    - 取消残留后台任务、清空降窗与活动压缩状态，调用 `restoreWindowStateFromEntries()` 从当前分支恢复 `WindowState`；
-   - 存在配置 warning 时提示用户，刷新状态栏，并通过 `pi.events` 发现/注册可选的 `pi-custom-footer` 页脚替换项（`replaces: "context"`，按本插件生效阈值动态同步 `color`）。
+   - 存在配置 warning 时提示用户，刷新状态栏，并通过 `pi.events` 发现/注册可选的 `pi-custom-footer` 页脚替换项（`replaces: "context"`、不显式固定 `slot` 以跟随 `context` 生效插槽与排序，按本插件生效阈值动态同步 `color`）。
 2. **`session_tree`**（分支切换 / 会话树导航）
    - 递增 `sessionEpoch`，立即取消进行中或就绪的后台任务、清空 `pendingDownshiftModel`；
    - 基于新分支条目重建 `WindowState` 并刷新状态栏。

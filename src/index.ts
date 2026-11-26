@@ -170,10 +170,10 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 		}
 
 		function registerWithCustomFooter(): void {
+			// Omit explicit `slot` so pi-custom-footer follows `context` across slots & order overrides.
 			emitCustomFooterEvent(CUSTOM_FOOTER_EVENTS.register, {
 				id: CUSTOM_FOOTER_ITEM_ID,
 				statusKey: STATUS_KEY,
-				slot: "stats",
 				replaces: "context",
 				color: lastFooterColor,
 				source: CUSTOM_FOOTER_SOURCE,

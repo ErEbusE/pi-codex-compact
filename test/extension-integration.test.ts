@@ -16,7 +16,12 @@ import type {
 	ToolLike,
 	WindowState,
 } from "../src/types.ts";
-import { STATUS_KEY } from "../src/ui-status.ts";
+import {
+	CUSTOM_FOOTER_EVENTS,
+	CUSTOM_FOOTER_ITEM_ID,
+	CUSTOM_FOOTER_SOURCE,
+	STATUS_KEY,
+} from "../src/ui-status.ts";
 
 interface RecordedStreamCall {
 	model: ModelLike;
@@ -54,11 +59,45 @@ function makeUsage(input: number, output = 200, cacheRead = 0): TokenUsage {
 	};
 }
 
+interface MockEventBus {
+	on(event: string, cb: (payload: unknown) => void): () => void;
+	emit(event: string, payload?: unknown): void;
+	emitted: Array<{ event: string; payload: unknown }>;
+}
+
+function createMockEventBus(): MockEventBus {
+	const listeners = new Map<string, Set<(payload: unknown) => void>>();
+	const emitted: Array<{ event: string; payload: unknown }> = [];
+	return {
+		emitted,
+		on(event: string, cb: (payload: unknown) => void) {
+			let set = listeners.get(event);
+			if (!set) {
+				set = new Set();
+				listeners.set(event, set);
+			}
+			set.add(cb);
+			return () => {
+				set?.delete(cb);
+			};
+		},
+		emit(event: string, payload?: unknown) {
+			emitted.push({ event, payload });
+			const set = listeners.get(event);
+			if (!set) return;
+			for (const cb of [...set]) {
+				cb(payload);
+			}
+		},
+	};
+}
+
 function createMockPiHarness(options: {
 	model?: ModelLike;
 	configOverride?: Partial<CodexCompactConfig>;
 	systemPrompt?: string;
 	tools?: ToolLike[];
+	events?: MockEventBus;
 	onStreamSimple?: (call: RecordedStreamCall) => Promise<AssistantLikeMessage>;
 } = {}) {
 	const tempDir = mkdtempSync(join(tmpdir(), "pi-codex-compact-int-"));
@@ -268,6 +307,7 @@ function createMockPiHarness(options: {
 	};
 
 	const pi = {
+		...(options.events ? { events: options.events } : {}),
 		on(eventName: string, handler: (event: any, ctx: any) => any) {
 			const existing = handlers.get(eventName) ?? [];
 			existing.push(handler);
@@ -667,7 +707,7 @@ describe("pi-codex-compact extension integration", () => {
 			const b1 = await h.emitTurnEnd({ message: turn1Msg, canContinue: true });
 			assert.equal(b1, undefined);
 			assert.equal(h.streamCalls.length, 1);
-			assert.match(h.statusByKey.get(STATUS_KEY) ?? "", /bg-compact/);
+			assert.equal(h.statusByKey.get(STATUS_KEY), "77.4%/100k (auto 0 ⟳)");
 
 			// While background compaction is running, a new turn arrives (live suffix!)
 			const liveUser = h.appendMessage({ role: "user", content: "Concurrent live turn", timestamp: 3 });
@@ -690,7 +730,7 @@ describe("pi-codex-compact extension integration", () => {
 			});
 			// Allow async promise continuation to settle
 			await new Promise((resolve) => setTimeout(resolve, 10));
-			assert.match(h.statusByKey.get(STATUS_KEY) ?? "", /bg-ready/);
+			assert.equal(h.statusByKey.get(STATUS_KEY), "80.4%/100k (auto 0 ✓)");
 
 			// Next turn_end installs the ready candidate atomically with live suffix preserved!
 			const b2 = await h.emitTurnEnd({ message: liveAssistantMsg, canContinue: true });
@@ -829,7 +869,7 @@ describe("pi-codex-compact extension integration", () => {
 
 			// off
 			await h.runCommand("codex-compact", "off");
-			assert.equal(h.statusByKey.get(STATUS_KEY), "compact:off");
+			assert.equal(h.statusByKey.get(STATUS_KEY), "25.2%/100k (off 0)");
 			assert.match(h.notifications[h.notifications.length - 1].message, /disabled/i);
 
 			// While off, session_before_compact yields undefined so Pi built-in fallback applies
@@ -838,13 +878,13 @@ describe("pi-codex-compact extension integration", () => {
 
 			// on
 			await h.runCommand("codex-compact", "on");
-			assert.match(h.statusByKey.get(STATUS_KEY) ?? "", /^ctx /);
+			assert.equal(h.statusByKey.get(STATUS_KEY), "25.2%/100k (auto 0)");
 
 			// toggle -> off, toggle -> on
 			await h.runCommand("codex-compact", "toggle");
-			assert.equal(h.statusByKey.get(STATUS_KEY), "compact:off");
+			assert.equal(h.statusByKey.get(STATUS_KEY), "25.2%/100k (off 0)");
 			await h.runCommand("codex-compact", "toggle");
-			assert.match(h.statusByKey.get(STATUS_KEY) ?? "", /^ctx /);
+			assert.equal(h.statusByKey.get(STATUS_KEY), "25.2%/100k (auto 0)");
 
 			// reset-window clears baseline and persists window custom entry
 			await h.runCommand("codex-compact", "reset-window");
@@ -1077,6 +1117,125 @@ describe("pi-codex-compact extension integration", () => {
 			assert.equal("toolChoice" in call.options, false);
 		} finally {
 			h.cleanup();
+		}
+	});
+
+	it("12. integrates with pi-custom-footer (loaded before or after) with replaces: context and threshold color sync", async () => {
+		// Scenario A: pi-custom-footer already active when pi-codex-compact loads
+		const busA = createMockEventBus();
+		busA.on(CUSTOM_FOOTER_EVENTS.discover, () => {
+			busA.emit(CUSTOM_FOOTER_EVENTS.ready, { version: 1 });
+		});
+
+		const hA = createMockPiHarness({
+			model: { provider: "openai", id: "gpt-5-1m", contextWindow: 1_000_000 },
+			configOverride: {
+				autoCompactPercent: 70,
+				hardWindowPercent: 85,
+				asyncThresholdPercent: 55,
+				postTurnPercent: 60,
+				asyncEnabled: false,
+			},
+			events: busA,
+		});
+		try {
+			const initialRegister = busA.emitted.find((e) => e.event === CUSTOM_FOOTER_EVENTS.register);
+			assert.ok(initialRegister, "Should register immediately via discover -> ready handshake");
+			assert.deepEqual(initialRegister.payload, {
+				id: CUSTOM_FOOTER_ITEM_ID,
+				statusKey: STATUS_KEY,
+				slot: "stats",
+				replaces: "context",
+				color: "dim",
+				source: CUSTOM_FOOTER_SOURCE,
+			});
+
+			await hA.emitSessionStart();
+			assert.equal(hA.statusByKey.get(STATUS_KEY), "0.0%/1.0M (auto 0)");
+
+			// Cross postTurnPercent (60%) -> color updates to warning
+			hA.appendMessage({ role: "user", content: "Build feature", timestamp: 1 });
+			const warnMsg: AssistantLikeMessage = {
+				role: "assistant",
+				content: [{ type: "text", text: "Working" }],
+				stopReason: "stop",
+				usage: makeUsage(619_800, 200),
+				timestamp: 2,
+			};
+			hA.appendMessage(warnMsg);
+			await hA.emitTurnEnd({ message: warnMsg, canContinue: true });
+			assert.equal(hA.statusByKey.get(STATUS_KEY), "62.0%/1.0M (auto 0)");
+
+			const updatesAfterWarn = busA.emitted.filter((e) => e.event === CUSTOM_FOOTER_EVENTS.update);
+			assert.equal(updatesAfterWarn.length, 1);
+			assert.deepEqual(updatesAfterWarn[0].payload, {
+				id: CUSTOM_FOOTER_ITEM_ID,
+				color: "warning",
+			});
+
+			// Turn off auto-compact at 62% -> falls back to native dim color and shows (off 0)
+			await hA.runCommand("codex-compact", "off");
+			assert.equal(hA.statusByKey.get(STATUS_KEY), "62.0%/1.0M (off 0)");
+			const updatesAfterOff = busA.emitted.filter((e) => e.event === CUSTOM_FOOTER_EVENTS.update);
+			assert.equal(updatesAfterOff.length, 2);
+			assert.deepEqual(updatesAfterOff[1].payload, {
+				id: CUSTOM_FOOTER_ITEM_ID,
+				color: "dim",
+			});
+
+			// Shutdown unregisters the footer item cleanly
+			await hA.emitSessionShutdown();
+			const unregister = busA.emitted.find((e) => e.event === CUSTOM_FOOTER_EVENTS.unregister);
+			assert.deepEqual(unregister?.payload, { id: CUSTOM_FOOTER_ITEM_ID });
+		} finally {
+			hA.cleanup();
+		}
+
+		// Scenario B: pi-custom-footer loads AFTER pi-codex-compact and emits ready later
+		const busB = createMockEventBus();
+		const hB = createMockPiHarness({
+			model: { provider: "openai", id: "gpt-5-1m", contextWindow: 1_000_000 },
+			configOverride: {
+				autoCompactPercent: 70,
+				hardWindowPercent: 85,
+				asyncEnabled: false,
+			},
+			events: busB,
+		});
+		try {
+			await hB.emitSessionStart();
+			// No pi-custom-footer yet -> no register/update spam, native setStatus works
+			assert.equal(
+				busB.emitted.some((e) => e.event === CUSTOM_FOOTER_EVENTS.register),
+				false,
+			);
+			assert.equal(hB.statusByKey.get(STATUS_KEY), "0.0%/1.0M (auto 0)");
+
+			// Push context to 76% (above autoCompactPercent: 70%) before footer arrives
+			hB.appendMessage({ role: "user", content: "Heavy prompt", timestamp: 1 });
+			hB.appendMessage({
+				role: "assistant",
+				content: [{ type: "text", text: "Reply" }],
+				stopReason: "stop",
+				usage: makeUsage(759_800, 200),
+				timestamp: 2,
+			});
+			await hB.runCommand("codex-compact", "status");
+			assert.equal(hB.statusByKey.get(STATUS_KEY), "76.0%/1.0M (auto 0 !)");
+
+			// pi-custom-footer arrives late and broadcasts ready -> registers with latest error color
+			busB.emit(CUSTOM_FOOTER_EVENTS.ready, { version: 1 });
+			const lateRegister = busB.emitted.find((e) => e.event === CUSTOM_FOOTER_EVENTS.register);
+			assert.deepEqual(lateRegister?.payload, {
+				id: CUSTOM_FOOTER_ITEM_ID,
+				statusKey: STATUS_KEY,
+				slot: "stats",
+				replaces: "context",
+				color: "error",
+				source: CUSTOM_FOOTER_SOURCE,
+			});
+		} finally {
+			hB.cleanup();
 		}
 	});
 });

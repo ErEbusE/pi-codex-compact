@@ -121,6 +121,18 @@ pi install .
 
 全局配置目录也可以通过 `PI_CODING_AGENT_DIR` 覆盖，默认是 `~/.pi/agent`。
 
+## 状态栏显示与 `pi-custom-footer` 适配
+
+启用 `showStatus`（默认 `true`）时，插件统一使用紧凑格式展示上下文占比、窗口长度、自动压缩状态与压缩轮次：
+
+- 正常：`7.6%/1.0M (auto 0)`
+- 关闭自动压缩：`7.6%/1.0M (off 0)`
+- 瞬态标记（括号内）：后台异步压缩中 `⟳`、后台摘要就绪 `✓`、达到压缩阈值 `!`（如 `77.2%/1.0M (auto 1 ⟳)`、`91.2%/200k (auto 1 !)`）
+
+**零依赖适配 `pi-custom-footer`**：
+- 当同时安装了 `pi-custom-footer` 时，插件会自动通过 `pi.events`（`custom-footer:discover` / `ready` / `register` / `update` / `unregister`）以 `replaces: "context"` 在统计行原位替换原生上下文统计项，并按本插件生效阈值动态着色（达自动/硬顶阈值 `error`、达异步/回合末阈值 `warning`，关闭自动压缩时回退原生 `>70%`/`>90%` 告警色）；
+- 未安装 `pi-custom-footer` 时，自动回退到 Pi 原生 `ctx.ui.setStatus("codex-compact", ...)` 底部状态栏，保持完全一致的显示样式。
+
 ## Slash 命令
 
 ```text

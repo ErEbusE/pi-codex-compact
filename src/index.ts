@@ -51,12 +51,17 @@ import type {
 	WindowState,
 } from "./types.ts";
 import {
+	CUSTOM_FOOTER_EVENTS,
+	CUSTOM_FOOTER_ITEM_ID,
+	CUSTOM_FOOTER_SOURCE,
 	STATUS_KEY,
 	formatCommandHelp,
 	formatDetailedStatusReport,
 	formatStatusBarText,
 	parseCodexCompactCommandArgs,
+	resolveStatusBarColor,
 } from "./ui-status.ts";
+import type { StatusBarColor } from "./ui-status.ts";
 
 export interface CodexCompactExtensionDeps {
 	configOverride?: Partial<CodexCompactConfig>;
@@ -147,6 +152,53 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 		let activeCompactionToken: symbol | null = null;
 		let sessionEpoch = 0;
 
+		let customFooterDetected = false;
+		let customFooterReadyUnsub: (() => void) | null = null;
+		let lastFooterColor: StatusBarColor = "dim";
+		let lastPushedFooterColor: StatusBarColor | null = null;
+
+		function emitCustomFooterEvent(eventName: string, payload?: unknown): void {
+			if (typeof pi?.events?.emit !== "function") {
+				return;
+			}
+			try {
+				pi.events.emit(eventName, payload);
+			} catch {
+				// Never let optional footer bus errors interfere with compaction.
+			}
+		}
+
+		function registerWithCustomFooter(): void {
+			emitCustomFooterEvent(CUSTOM_FOOTER_EVENTS.register, {
+				id: CUSTOM_FOOTER_ITEM_ID,
+				statusKey: STATUS_KEY,
+				slot: "stats",
+				replaces: "context",
+				color: lastFooterColor,
+				source: CUSTOM_FOOTER_SOURCE,
+			});
+			lastPushedFooterColor = lastFooterColor;
+		}
+
+		function ensureCustomFooterBridge(): void {
+			if (customFooterReadyUnsub !== null || typeof pi?.events?.on !== "function") {
+				return;
+			}
+			try {
+				const maybeUnsub = pi.events.on(CUSTOM_FOOTER_EVENTS.ready, () => {
+					customFooterDetected = true;
+					registerWithCustomFooter();
+				});
+				customFooterReadyUnsub =
+					typeof maybeUnsub === "function" ? (maybeUnsub as () => void) : () => {};
+			} catch {
+				// Ignore if host event bus is unavailable or rejects subscription.
+			}
+		}
+
+		ensureCustomFooterBridge();
+		emitCustomFooterEvent(CUSTOM_FOOTER_EVENTS.discover);
+
 		function getEffectiveConfig(model?: ModelLike | ModelSnapshot | null): ResolvedModelCompactConfig {
 			const resolved = resolveModelCompactConfig(rawConfig, model);
 			if (runtimeEnabledOverride !== null) {
@@ -177,6 +229,16 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 		function refreshStatus(ctx: any, overrideActiveTokens?: number): ContextWindowStatus | undefined {
 			const currentModel = ctx?.model as ModelLike | undefined;
 			const resolved = getEffectiveConfig(currentModel);
+			let cachedContextUsage: { tokens?: number | null; contextWindow?: number } | undefined;
+			let contextUsageLoaded = false;
+			const readContextUsage = () => {
+				if (!contextUsageLoaded) {
+					contextUsageLoaded = true;
+					cachedContextUsage =
+						typeof ctx?.getContextUsage === "function" ? ctx.getContextUsage() : undefined;
+				}
+				return cachedContextUsage;
+			};
 
 			if (currentModel) {
 				let activeTokens = overrideActiveTokens;
@@ -186,7 +248,7 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 						const projection = buildSimpleProjection(branchEntries);
 						activeTokens = estimateActiveContextTokens(projection, branchEntries);
 					} else {
-						const contextUsage = ctx?.getContextUsage?.();
+						const contextUsage = readContextUsage();
 						if (typeof contextUsage?.tokens === "number") {
 							activeTokens = contextUsage.tokens;
 						} else {
@@ -204,16 +266,36 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 				lastStatus = undefined;
 			}
 
+			const contextWindow =
+				typeof currentModel?.contextWindow === "number" && currentModel.contextWindow > 0
+					? currentModel.contextWindow
+					: readContextUsage()?.contextWindow;
+
 			const statusText = formatStatusBarText({
 				enabled: resolved.enabled,
 				status: lastStatus,
+				contextWindow,
 				windowState,
 				asyncState: asyncCompactor.getVisualState(),
 				config: resolved,
 			});
 
+			const footerColor = resolveStatusBarColor({
+				enabled: resolved.enabled,
+				status: lastStatus,
+			});
+			lastFooterColor = footerColor;
+
 			if (typeof ctx?.ui?.setStatus === "function") {
 				ctx.ui.setStatus(STATUS_KEY, statusText);
+			}
+
+			if (customFooterDetected && lastPushedFooterColor !== footerColor) {
+				emitCustomFooterEvent(CUSTOM_FOOTER_EVENTS.update, {
+					id: CUSTOM_FOOTER_ITEM_ID,
+					color: footerColor,
+				});
+				lastPushedFooterColor = footerColor;
 			}
 
 			return lastStatus;
@@ -512,7 +594,13 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 				);
 			}
 
+			ensureCustomFooterBridge();
 			refreshStatus(ctx);
+			if (customFooterDetected) {
+				registerWithCustomFooter();
+			} else {
+				emitCustomFooterEvent(CUSTOM_FOOTER_EVENTS.discover);
+			}
 		});
 
 		pi.on("session_tree", (_event: any, ctx: any) => {
@@ -1054,6 +1142,17 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 		pi.on("session_shutdown", () => {
 			sessionEpoch++;
 			asyncCompactor.cancel("shutdown");
+			if (customFooterDetected) {
+				emitCustomFooterEvent(CUSTOM_FOOTER_EVENTS.unregister, {
+					id: CUSTOM_FOOTER_ITEM_ID,
+				});
+			}
+			customFooterDetected = false;
+			lastPushedFooterColor = null;
+			if (customFooterReadyUnsub) {
+				customFooterReadyUnsub();
+				customFooterReadyUnsub = null;
+			}
 		});
 
 		// =========================================================================

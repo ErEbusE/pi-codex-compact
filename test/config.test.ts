@@ -11,11 +11,16 @@ import {
 	validateConfig,
 } from "../src/config.ts";
 import {
+	CUSTOM_FOOTER_EVENTS,
+	CUSTOM_FOOTER_ITEM_ID,
+	CUSTOM_FOOTER_SOURCE,
 	STATUS_KEY,
 	formatCommandHelp,
+	formatCompactTokens,
 	formatDetailedStatusReport,
 	formatStatusBarText,
 	parseCodexCompactCommandArgs,
+	resolveStatusBarColor,
 } from "../src/ui-status.ts";
 import type {
 	CodexCompactConfig,
@@ -520,81 +525,108 @@ test("resolveModelCompactConfig re-enforces percentage invariants after override
 	assert.equal(clamped.postTurnPercent, 80);
 });
 
-test("STATUS_KEY is stable", () => {
+test("STATUS_KEY and custom-footer constants are stable", () => {
 	assert.equal(STATUS_KEY, "codex-compact");
+	assert.equal(CUSTOM_FOOTER_ITEM_ID, "pi-codex-compact:context");
+	assert.equal(CUSTOM_FOOTER_SOURCE, "pi-codex-compact");
+	assert.equal(CUSTOM_FOOTER_EVENTS.register, "custom-footer:register");
+	assert.equal(CUSTOM_FOOTER_EVENTS.update, "custom-footer:update");
+	assert.equal(CUSTOM_FOOTER_EVENTS.unregister, "custom-footer:unregister");
+	assert.equal(CUSTOM_FOOTER_EVENTS.ready, "custom-footer:ready");
+	assert.equal(CUSTOM_FOOTER_EVENTS.discover, "custom-footer:discover");
 });
 
-test("formatStatusBarText covers disabled, normal, async, and due states", () => {
+test("formatCompactTokens matches Pi / pi-custom-footer compact notation", () => {
+	assert.equal(formatCompactTokens(undefined), "?");
+	assert.equal(formatCompactTokens(0), "?");
+	assert.equal(formatCompactTokens(-10), "?");
+	assert.equal(formatCompactTokens(512), "512");
+	assert.equal(formatCompactTokens(8_192), "8.2k");
+	assert.equal(formatCompactTokens(128_000), "128k");
+	assert.equal(formatCompactTokens(200_000), "200k");
+	assert.equal(formatCompactTokens(1_000_000), "1.0M");
+	assert.equal(formatCompactTokens(1_048_576), "1.0M");
+	assert.equal(formatCompactTokens(12_000_000), "12M");
+});
+
+test("formatStatusBarText covers auto, off, async, and due states in unified style", () => {
 	const config = makeResolvedConfig();
-	const windowState = makeWindowState({ windowNumber: 1 });
+	const windowState = makeWindowState({ windowNumber: 0 });
 
 	assert.equal(
 		formatStatusBarText({
 			enabled: true,
-			status: makeStatus({ usagePercent: 62 }),
+			status: makeStatus({ usagePercent: 7.6 }),
+			contextWindow: 1_000_000,
 			windowState,
 			asyncState: "idle",
 			config,
 		}),
-		"ctx 62% · w#1",
+		"7.6%/1.0M (auto 0)",
 	);
 	assert.equal(
 		formatStatusBarText({
 			enabled: false,
-			status: makeStatus({ usagePercent: 91, tokenLimitReached: true }),
-			windowState,
-			asyncState: "idle",
-			config,
-		}),
-		"compact:off",
-	);
-	assert.equal(
-		formatStatusBarText({
-			enabled: true,
-			status: makeStatus({ usagePercent: 77 }),
+			status: makeStatus({ usagePercent: 7.6, tokenLimitReached: true }),
+			contextWindow: 1_000_000,
 			windowState,
 			asyncState: "running",
 			config,
 		}),
-		"ctx 77% · w#1 · bg-compact...",
+		"7.6%/1.0M (off 0)",
+	);
+	assert.equal(
+		formatStatusBarText({
+			enabled: true,
+			status: makeStatus({ usagePercent: 77.2 }),
+			contextWindow: 1_000_000,
+			windowState: makeWindowState({ windowNumber: 1 }),
+			asyncState: "running",
+			config,
+		}),
+		"77.2%/1.0M (auto 1 ⟳)",
 	);
 	assert.equal(
 		formatStatusBarText({
 			enabled: true,
 			status: makeStatus({ usagePercent: 79 }),
-			windowState,
+			contextWindow: 200_000,
+			windowState: makeWindowState({ windowNumber: 1 }),
 			asyncState: "ready",
 			config,
 		}),
-		"ctx 79% · w#1 · bg-ready",
+		"79.0%/200k (auto 1 ✓)",
 	);
 	assert.equal(
 		formatStatusBarText({
 			enabled: true,
-			status: makeStatus({ usagePercent: 91, tokenLimitReached: true }),
-			windowState,
+			status: makeStatus({ usagePercent: 91.2, tokenLimitReached: true }),
+			contextWindow: 200_000,
+			windowState: makeWindowState({ windowNumber: 1 }),
 			asyncState: "idle",
 			config,
 		}),
-		"ctx 91% · w#1 · due",
+		"91.2%/200k (auto 1 !)",
 	);
 	assert.equal(
 		formatStatusBarText({
 			enabled: true,
 			status: makeStatus({ usagePercent: 96, hardLimitReached: true }),
+			contextWindow: 128_000,
 			windowState: makeWindowState({ windowNumber: 3 }),
 			asyncState: "idle",
 			config,
 		}),
-		"ctx 96% · w#3 · due",
+		"96.0%/128k (auto 3 !)",
 	);
 });
 
-test("formatStatusBarText hides output when showStatus is false and handles missing status", () => {
+test("formatStatusBarText hides output when showStatus is false and handles missing status/window", () => {
 	assert.equal(
 		formatStatusBarText({
 			enabled: true,
 			status: makeStatus(),
+			contextWindow: 1_000_000,
 			windowState: makeWindowState(),
 			asyncState: "idle",
 			config: makeResolvedConfig({ showStatus: false }),
@@ -604,11 +636,91 @@ test("formatStatusBarText hides output when showStatus is false and handles miss
 	assert.equal(
 		formatStatusBarText({
 			enabled: true,
+			windowState: makeWindowState({
+				windowNumber: 2,
+				lastModel: { provider: "openai", id: "gpt-5", contextWindow: 200_000 },
+			}),
+			asyncState: "idle",
+			config: makeResolvedConfig(),
+		}),
+		"?/200k (auto 2)",
+	);
+	assert.equal(
+		formatStatusBarText({
+			enabled: true,
 			windowState: makeWindowState({ windowNumber: 2 }),
 			asyncState: "idle",
 			config: makeResolvedConfig(),
 		}),
-		"ctx n/a · w#2",
+		"?/? (auto 2)",
+	);
+});
+
+test("resolveStatusBarColor tracks plugin effective thresholds and native fallback when off", () => {
+	assert.equal(resolveStatusBarColor({ enabled: true }), "dim");
+	assert.equal(
+		resolveStatusBarColor({
+			enabled: true,
+			status: makeStatus({ usagePercent: 60 }),
+		}),
+		"dim",
+	);
+	assert.equal(
+		resolveStatusBarColor({
+			enabled: true,
+			status: makeStatus({ usagePercent: 65, asyncThresholdReached: true }),
+		}),
+		"warning",
+	);
+	assert.equal(
+		resolveStatusBarColor({
+			enabled: true,
+			status: makeStatus({ usagePercent: 72, asyncThresholdLimit: 85_000, postTurnLimit: 88_000 }),
+		}),
+		"dim",
+	);
+	assert.equal(
+		resolveStatusBarColor({
+			enabled: true,
+			status: makeStatus({ usagePercent: 72, asyncThresholdLimit: null, postTurnLimit: null }),
+		}),
+		"warning",
+	);
+	assert.equal(
+		resolveStatusBarColor({
+			enabled: true,
+			status: makeStatus({ usagePercent: 70, tokenLimitReached: true }),
+		}),
+		"error",
+	);
+	assert.equal(
+		resolveStatusBarColor({
+			enabled: true,
+			status: makeStatus({ usagePercent: 95, hardLimitReached: true }),
+		}),
+		"error",
+	);
+	// Disabled falls back to native Pi >70% warning / >90% error bands
+	assert.equal(
+		resolveStatusBarColor({
+			enabled: false,
+			status: makeStatus({ usagePercent: 60, tokenLimitReached: true }),
+		}),
+		"dim",
+	);
+	assert.equal(
+		resolveStatusBarColor({
+			enabled: false,
+			status: makeStatus({ usagePercent: 75 }),
+		}),
+		"warning",
+	);
+	assert.equal(
+		resolveStatusBarColor({
+			enabled: false,
+			status: makeStatus({ usagePercent: 91 }),
+		}),
+		"error",
 	);
 });
 

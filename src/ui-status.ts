@@ -14,7 +14,18 @@ import type {
 
 export const STATUS_KEY = "codex-compact";
 
+export const CUSTOM_FOOTER_ITEM_ID = "pi-codex-compact:context";
+export const CUSTOM_FOOTER_SOURCE = "pi-codex-compact";
+export const CUSTOM_FOOTER_EVENTS = {
+	register: "custom-footer:register",
+	update: "custom-footer:update",
+	unregister: "custom-footer:unregister",
+	ready: "custom-footer:ready",
+	discover: "custom-footer:discover",
+} as const;
+
 export type AsyncVisualState = "idle" | "running" | "ready";
+export type StatusBarColor = "dim" | "warning" | "error";
 
 function formatWindowNumber(windowState: WindowState): string {
 	const number = windowState.windowNumber;
@@ -26,38 +37,98 @@ function formatPercent(value: number | null | undefined): string {
 	return `${Math.round(value)}%`;
 }
 
+function formatStatusPercent(value: number | null | undefined): string {
+	if (typeof value !== "number" || !Number.isFinite(value)) return "?";
+	return `${value.toFixed(1)}%`;
+}
+
+/**
+ * Format a context window token count in compact Pi / pi-custom-footer notation
+ * (e.g. `1.0M`, `200k`, `128k`, `8.2k`, `512`, or `?` when unavailable).
+ */
+export function formatCompactTokens(count: number | null | undefined): string {
+	if (typeof count !== "number" || !Number.isFinite(count) || count <= 0) return "?";
+	if (count < 1000) return String(Math.round(count));
+	if (count < 10_000) return `${(count / 1000).toFixed(1)}k`;
+	if (count < 1_000_000) return `${Math.round(count / 1000)}k`;
+	if (count < 10_000_000) return `${(count / 1_000_000).toFixed(1)}M`;
+	return `${Math.round(count / 1_000_000)}M`;
+}
+
 function formatTokenCount(value: number | null | undefined): string {
 	if (typeof value !== "number" || !Number.isFinite(value)) return "n/a";
 	return String(Math.round(value));
 }
 
 /**
- * Build the short status shown in the Pi status bar. Returns undefined when
- * status display is disabled in config.
+ * Resolve the footer theme color for the context status item based on the
+ * plugin's effective compaction thresholds (falling back to native Pi bands
+ * when auto-compaction is disabled).
+ */
+export function resolveStatusBarColor(input: {
+	enabled: boolean;
+	status?: ContextWindowStatus;
+}): StatusBarColor {
+	const { enabled, status } = input;
+	if (!status || !Number.isFinite(status.usagePercent)) return "dim";
+
+	if (!enabled) {
+		if (status.usagePercent > 90) return "error";
+		if (status.usagePercent > 70) return "warning";
+		return "dim";
+	}
+
+	if (status.hardLimitReached || status.tokenLimitReached) {
+		return "error";
+	}
+	if (status.asyncThresholdReached || status.postTurnReached) {
+		return "warning";
+	}
+	if (status.asyncThresholdLimit === null && status.postTurnLimit === null && status.usagePercent > 70) {
+		return "warning";
+	}
+	return "dim";
+}
+
+/**
+ * Build the compact status shown in Pi's status bar (or in-place inside
+ * `pi-custom-footer` replacing the built-in `context` item):
+ * `7.6%/1.0M (auto 0)`, `7.6%/1.0M (off 0)`, `76.2%/1.0M (auto 0 ⟳)`, etc.
+ * Returns `undefined` when status display is disabled in config.
  */
 export function formatStatusBarText(input: {
 	enabled: boolean;
 	status?: ContextWindowStatus;
+	contextWindow?: number;
 	windowState: WindowState;
 	asyncState: AsyncVisualState;
 	config: ResolvedModelCompactConfig;
 }): string | undefined {
-	const { enabled, status, windowState, asyncState, config } = input;
+	const { enabled, status, contextWindow, windowState, asyncState, config } = input;
 	if (!config.showStatus) return undefined;
-	if (!enabled) return "compact:off";
 
-	const parts = [`ctx ${formatPercent(status?.usagePercent)}`, `w#${formatWindowNumber(windowState)}`];
-	const due = status !== undefined && (status.tokenLimitReached || status.hardLimitReached);
+	const effectiveWindow =
+		typeof contextWindow === "number" && Number.isFinite(contextWindow) && contextWindow > 0
+			? contextWindow
+			: windowState.lastModel?.contextWindow;
+	const percentText = formatStatusPercent(status?.usagePercent);
+	const windowText = formatCompactTokens(effectiveWindow);
+	const modeText = enabled ? "auto" : "off";
+	const roundsText = formatWindowNumber(windowState);
 
-	if (asyncState === "running") {
-		parts.push("bg-compact...");
-	} else if (due) {
-		parts.push("due");
-	} else if (asyncState === "ready") {
-		parts.push("bg-ready");
+	const metaParts = [modeText, roundsText];
+	if (enabled) {
+		const due = status !== undefined && (status.tokenLimitReached || status.hardLimitReached);
+		if (asyncState === "running") {
+			metaParts.push("⟳");
+		} else if (due) {
+			metaParts.push("!");
+		} else if (asyncState === "ready") {
+			metaParts.push("✓");
+		}
 	}
 
-	return parts.join(" · ");
+	return `${percentText}/${windowText} (${metaParts.join(" ")})`;
 }
 
 /**

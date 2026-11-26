@@ -2,4 +2,3 @@ node_modules/
 dist/
 .worker-logs/
 *.log
-upstream/

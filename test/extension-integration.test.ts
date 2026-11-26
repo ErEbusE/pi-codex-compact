@@ -1238,4 +1238,101 @@ describe("pi-codex-compact extension integration", () => {
 			hB.cleanup();
 		}
 	});
+
+	it("13. shows ?/<window> and dim color after compaction until the next valid LLM response", async () => {
+		const bus = createMockEventBus();
+		bus.on(CUSTOM_FOOTER_EVENTS.discover, () => {
+			bus.emit(CUSTOM_FOOTER_EVENTS.ready, { version: 1 });
+		});
+
+		const h = createMockPiHarness({
+			model: { provider: "openai", id: "gpt-5", contextWindow: 100_000 },
+			configOverride: {
+				postTurnPercent: 80,
+				autoCompactPercent: 90,
+				hardWindowPercent: 95,
+				asyncEnabled: false,
+				keepRecentTokens: 1_000,
+			},
+			events: bus,
+		});
+		try {
+			await h.emitSessionStart();
+			assert.equal(h.statusByKey.get(STATUS_KEY), "0.0%/100k (auto 0)");
+
+			// Reach 85% (warning) before post-turn compaction
+			h.appendMessage({ role: "user", content: "Old task " + "x".repeat(4_000), timestamp: 1 });
+			const preMsg: AssistantLikeMessage = {
+				role: "assistant",
+				content: [{ type: "text", text: "Pre-compaction reply" }],
+				stopReason: "stop",
+				usage: makeUsage(84_800, 200),
+				timestamp: 2,
+			};
+			h.appendMessage(preMsg);
+			await h.emitTurnEnd({ message: preMsg, canContinue: false });
+			assert.equal(h.statusByKey.get(STATUS_KEY), "85.0%/100k (auto 0)");
+			const lastColorBeforeCompact = bus.emitted
+				.filter((e) => e.event === CUSTOM_FOOTER_EVENTS.update)
+				.at(-1)?.payload as { color?: string } | undefined;
+			assert.equal(lastColorBeforeCompact?.color, "warning");
+
+			// Boundary compaction in agent_before_settle immediately displays ?/100k (auto 1) and resets color to dim
+			const settled = await h.emitAgentBeforeSettle();
+			assert.ok(settled?.entries?.length === 2);
+			assert.equal(h.statusByKey.get(STATUS_KEY), "?/100k (auto 1)");
+			const lastColorAfterCompact = bus.emitted
+				.filter((e) => e.event === CUSTOM_FOOTER_EVENTS.update)
+				.at(-1)?.payload as { color?: string } | undefined;
+			assert.equal(lastColorAfterCompact?.color, "dim");
+
+			// Toggling off/on, running status, or resuming still keeps ?/100k until a valid assistant responds
+			await h.runCommand("codex-compact", "off");
+			assert.equal(h.statusByKey.get(STATUS_KEY), "?/100k (off 1)");
+			await h.runCommand("codex-compact", "on");
+			assert.equal(h.statusByKey.get(STATUS_KEY), "?/100k (auto 1)");
+			await h.emitSessionStart();
+			assert.equal(h.statusByKey.get(STATUS_KEY), "?/100k (auto 1)");
+
+			// An aborted assistant response after compaction does NOT confirm usage
+			h.appendMessage({ role: "user", content: "Next prompt", timestamp: 3 });
+			const abortedMsg: AssistantLikeMessage = {
+				role: "assistant",
+				content: [{ type: "text", text: "Interrupted" }],
+				stopReason: "aborted",
+				usage: makeUsage(10_000, 100),
+				timestamp: 4,
+			};
+			h.appendMessage(abortedMsg);
+			await h.emitTurnEnd({ message: abortedMsg, outcome: "aborted", canContinue: false });
+			assert.equal(h.statusByKey.get(STATUS_KEY), "?/100k (auto 1)");
+
+			// Next valid assistant response confirms post-compaction usage
+			const postMsg: AssistantLikeMessage = {
+				role: "assistant",
+				content: [{ type: "text", text: "Confirmed post-compaction reply" }],
+				stopReason: "stop",
+				usage: makeUsage(12_100, 200),
+				timestamp: 5,
+			};
+			h.appendMessage(postMsg);
+			await h.emitTurnEnd({ message: postMsg, canContinue: false });
+			assert.equal(h.statusByKey.get(STATUS_KEY), "12.3%/100k (auto 1)");
+
+			// Standard session_compact path also transitions cleanly to ?/100k (auto 2)
+			const manualCompEntry: SessionEntryLike = {
+				type: "compaction",
+				id: "c-manual-2",
+				parentId: h.branchEntries.at(-1)?.id ?? null,
+				timestamp: "2026-01-01T00:06:00.000Z",
+				summary: "Manual summary",
+				firstKeptEntryId: null,
+			};
+			h.branchEntries.push(manualCompEntry);
+			await h.emitSessionCompact(manualCompEntry, "manual");
+			assert.equal(h.statusByKey.get(STATUS_KEY), "?/100k (auto 2)");
+		} finally {
+			h.cleanup();
+		}
+	});
 });

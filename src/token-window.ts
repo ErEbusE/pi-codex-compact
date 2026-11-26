@@ -329,6 +329,36 @@ function estimateFallbackProjectedTokens(projectedEntries: readonly ProjectedEnt
 	return systemTokens + nonSystemTokens;
 }
 
+export function hasUnconfirmedPostCompactionUsage(
+	projectedEntries: readonly ProjectedEntryLike[],
+	branchEntries: readonly SessionEntryLike[],
+): boolean {
+	let latestCompactionIdx = -1;
+	for (let i = branchEntries.length - 1; i >= 0; i--) {
+		if (branchEntries[i].type === "compaction") {
+			latestCompactionIdx = i;
+			break;
+		}
+	}
+	if (latestCompactionIdx < 0) {
+		return false;
+	}
+
+	const projectedUsageEntryIds = new Set<string>();
+	for (const entry of projectedEntries) {
+		if (entry.messages.some((message) => getValidAssistantUsageTokens(message) > 0)) {
+			projectedUsageEntryIds.add(entry.sourceEntry.id);
+		}
+	}
+
+	for (let i = latestCompactionIdx + 1; i < branchEntries.length; i++) {
+		if (projectedUsageEntryIds.has(branchEntries[i].id)) {
+			return false;
+		}
+	}
+	return true;
+}
+
 export function estimateActiveContextTokens(
 	projectedEntries: readonly ProjectedEntryLike[],
 	branchEntries?: readonly SessionEntryLike[],

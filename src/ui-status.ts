@@ -68,9 +68,10 @@ function formatTokenCount(value: number | null | undefined): string {
 export function resolveStatusBarColor(input: {
 	enabled: boolean;
 	status?: ContextWindowStatus;
+	usageUnknown?: boolean;
 }): StatusBarColor {
-	const { enabled, status } = input;
-	if (!status || !Number.isFinite(status.usagePercent)) return "dim";
+	const { enabled, status, usageUnknown } = input;
+	if (usageUnknown || !status || !Number.isFinite(status.usagePercent)) return "dim";
 
 	if (!enabled) {
 		if (status.usagePercent > 90) return "error";
@@ -99,26 +100,28 @@ export function resolveStatusBarColor(input: {
 export function formatStatusBarText(input: {
 	enabled: boolean;
 	status?: ContextWindowStatus;
+	usageUnknown?: boolean;
 	contextWindow?: number;
 	windowState: WindowState;
 	asyncState: AsyncVisualState;
 	config: ResolvedModelCompactConfig;
 }): string | undefined {
-	const { enabled, status, contextWindow, windowState, asyncState, config } = input;
+	const { enabled, status, usageUnknown, contextWindow, windowState, asyncState, config } = input;
 	if (!config.showStatus) return undefined;
 
 	const effectiveWindow =
 		typeof contextWindow === "number" && Number.isFinite(contextWindow) && contextWindow > 0
 			? contextWindow
 			: windowState.lastModel?.contextWindow;
-	const percentText = formatStatusPercent(status?.usagePercent);
+	const percentText = usageUnknown ? "?" : formatStatusPercent(status?.usagePercent);
 	const windowText = formatCompactTokens(effectiveWindow);
 	const modeText = enabled ? "auto" : "off";
 	const roundsText = formatWindowNumber(windowState);
 
 	const metaParts = [modeText, roundsText];
 	if (enabled) {
-		const due = status !== undefined && (status.tokenLimitReached || status.hardLimitReached);
+		const due =
+			!usageUnknown && status !== undefined && (status.tokenLimitReached || status.hardLimitReached);
 		if (asyncState === "running") {
 			metaParts.push("⟳");
 		} else if (due) {

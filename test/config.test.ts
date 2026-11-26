@@ -654,10 +654,50 @@ test("formatStatusBarText hides output when showStatus is false and handles miss
 		}),
 		"?/? (auto 2)",
 	);
+	assert.equal(
+		formatStatusBarText({
+			enabled: true,
+			status: makeStatus({ usagePercent: 92, tokenLimitReached: true, hardLimitReached: true }),
+			usageUnknown: true,
+			contextWindow: 1_000_000,
+			windowState: makeWindowState({ windowNumber: 1 }),
+			asyncState: "idle",
+			config: makeResolvedConfig(),
+		}),
+		"?/1.0M (auto 1)",
+	);
+	assert.equal(
+		formatStatusBarText({
+			enabled: false,
+			status: makeStatus({ usagePercent: 92 }),
+			usageUnknown: true,
+			contextWindow: 1_000_000,
+			windowState: makeWindowState({ windowNumber: 1 }),
+			asyncState: "idle",
+			config: makeResolvedConfig(),
+		}),
+		"?/1.0M (off 1)",
+	);
 });
 
 test("resolveStatusBarColor tracks plugin effective thresholds and native fallback when off", () => {
 	assert.equal(resolveStatusBarColor({ enabled: true }), "dim");
+	assert.equal(
+		resolveStatusBarColor({
+			enabled: true,
+			status: makeStatus({ usagePercent: 95, tokenLimitReached: true, hardLimitReached: true }),
+			usageUnknown: true,
+		}),
+		"dim",
+	);
+	assert.equal(
+		resolveStatusBarColor({
+			enabled: false,
+			status: makeStatus({ usagePercent: 95 }),
+			usageUnknown: true,
+		}),
+		"dim",
+	);
 	assert.equal(
 		resolveStatusBarColor({
 			enabled: true,

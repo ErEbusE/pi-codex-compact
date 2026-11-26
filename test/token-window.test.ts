@@ -14,6 +14,7 @@ import {
 	estimateMessagesTokens,
 	evaluateCompactionTrigger,
 	formatModelKey,
+	hasUnconfirmedPostCompactionUsage,
 	recordServerUsageBaseline,
 	restoreWindowStateFromEntries,
 	setEstimatedBaselineIfMissing,
@@ -275,6 +276,65 @@ test("estimateActiveContextTokens uses valid assistant usage and invalidates on 
 	];
 	const fallbackTokens = estimateActiveContextTokens(projected, branchWithEdit);
 	assert.equal(fallbackTokens, estimateMessagesTokens([userMsg, asstMsg, trailingUser]));
+});
+
+test("hasUnconfirmedPostCompactionUsage mirrors Pi post-compaction unknown semantics", () => {
+	const user1: AgentLikeMessage = { role: "user", content: "hi", timestamp: 1 };
+	const asst1: AgentLikeMessage = {
+		role: "assistant",
+		content: [{ type: "text", text: "ok" }],
+		stopReason: "stop",
+		usage: { input: 900, output: 100, cacheRead: 0, cacheWrite: 0, totalTokens: 1000 },
+		timestamp: 2,
+	};
+	const summaryMsg: AgentLikeMessage = { role: "compactionSummary", summary: "summary", timestamp: 3 };
+	const abortedAsst: AgentLikeMessage = {
+		role: "assistant",
+		content: [{ type: "text", text: "partial" }],
+		stopReason: "aborted",
+		usage: { input: 500, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 510 },
+		timestamp: 4,
+	};
+	const postAsst: AgentLikeMessage = {
+		role: "assistant",
+		content: [{ type: "text", text: "resumed" }],
+		stopReason: "stop",
+		usage: { input: 400, output: 50, cacheRead: 0, cacheWrite: 0, totalTokens: 450 },
+		timestamp: 5,
+	};
+
+	const p1 = makeProjected("m1", [user1]);
+	const p2 = makeProjected("m2", [asst1]);
+	const pComp = makeProjected("c1", [summaryMsg], "compaction");
+	const pAborted = makeProjected("m3", [abortedAsst]);
+	const pPost = makeProjected("m4", [postAsst]);
+
+	// Before any compaction: false
+	assert.equal(hasUnconfirmedPostCompactionUsage([p1, p2], [p1.sourceEntry, p2.sourceEntry]), false);
+
+	// Immediately after compaction (even when kept pre-compaction assistant exists in projection): true
+	assert.equal(
+		hasUnconfirmedPostCompactionUsage([pComp, p2], [p1.sourceEntry, p2.sourceEntry, pComp.sourceEntry]),
+		true,
+	);
+
+	// Aborted/error post-compaction assistant does not confirm usage: still true
+	assert.equal(
+		hasUnconfirmedPostCompactionUsage(
+			[pComp, pAborted],
+			[p1.sourceEntry, p2.sourceEntry, pComp.sourceEntry, pAborted.sourceEntry],
+		),
+		true,
+	);
+
+	// Valid post-compaction assistant confirms usage: false
+	assert.equal(
+		hasUnconfirmedPostCompactionUsage(
+			[pComp, pPost],
+			[p1.sourceEntry, p2.sourceEntry, pComp.sourceEntry, pPost.sourceEntry],
+		),
+		false,
+	);
 });
 
 test("recordServerUsageBaseline, setEstimatedBaselineIfMissing, and advanceWindowState", () => {

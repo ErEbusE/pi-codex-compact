@@ -27,6 +27,7 @@ import {
 	estimateActiveContextTokens,
 	evaluateCompactionTrigger,
 	formatModelKey,
+	hasUnconfirmedPostCompactionUsage,
 	recordServerUsageBaseline,
 	restoreWindowStateFromEntries,
 } from "./token-window.ts";
@@ -226,10 +227,16 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 			return [];
 		}
 
-		function refreshStatus(ctx: any, overrideActiveTokens?: number): ContextWindowStatus | undefined {
+		function refreshStatus(
+			ctx: any,
+			overrideActiveTokens?: number,
+			options?: { usageUnknown?: boolean },
+		): ContextWindowStatus | undefined {
 			const currentModel = ctx?.model as ModelLike | undefined;
 			const resolved = getEffectiveConfig(currentModel);
-			let cachedContextUsage: { tokens?: number | null; contextWindow?: number } | undefined;
+			let cachedContextUsage:
+				| { tokens?: number | null; contextWindow?: number; percent?: number | null }
+				| undefined;
 			let contextUsageLoaded = false;
 			const readContextUsage = () => {
 				if (!contextUsageLoaded) {
@@ -240,6 +247,8 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 				return cachedContextUsage;
 			};
 
+			let usageUnknown = options?.usageUnknown === true;
+
 			if (currentModel) {
 				let activeTokens = overrideActiveTokens;
 				if (activeTokens === undefined) {
@@ -247,6 +256,9 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 					if (branchEntries.length > 0) {
 						const projection = buildSimpleProjection(branchEntries);
 						activeTokens = estimateActiveContextTokens(projection, branchEntries);
+						if (!usageUnknown && hasUnconfirmedPostCompactionUsage(projection, branchEntries)) {
+							usageUnknown = true;
+						}
 					} else {
 						const contextUsage = readContextUsage();
 						if (typeof contextUsage?.tokens === "number") {
@@ -254,6 +266,12 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 						} else {
 							activeTokens = 0;
 						}
+					}
+				}
+				if (!usageUnknown) {
+					const contextUsage = readContextUsage();
+					if (contextUsage && (contextUsage.percent === null || contextUsage.tokens === null)) {
+						usageUnknown = true;
 					}
 				}
 				lastStatus = computeContextWindowStatus(
@@ -274,6 +292,7 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 			const statusText = formatStatusBarText({
 				enabled: resolved.enabled,
 				status: lastStatus,
+				usageUnknown,
 				contextWindow,
 				windowState,
 				asyncState: asyncCompactor.getVisualState(),
@@ -283,6 +302,7 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 			const footerColor = resolveStatusBarColor({
 				enabled: resolved.enabled,
 				status: lastStatus,
+				usageUnknown,
 			});
 			lastFooterColor = footerColor;
 
@@ -442,7 +462,7 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 				data: windowState,
 			};
 
-			refreshStatus(ctx);
+			refreshStatus(ctx, undefined, { usageUnknown: true });
 
 			return {
 				entries: [...(existingEntries ?? []), compactionDraft, windowDraft],
@@ -645,7 +665,9 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 
 				if (decision.action === "model_downshift") {
 					pendingDownshiftModel = prevModel;
-					refreshStatus(ctx, activeTokens);
+					refreshStatus(ctx, activeTokens, {
+						usageUnknown: hasUnconfirmedPostCompactionUsage(projection, branchEntries),
+					});
 
 					if (typeof ctx?.isIdle === "function" && ctx.isIdle() && typeof ctx?.compact === "function") {
 						downshiftCompactionPending = true;
@@ -709,7 +731,9 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 					pendingDownshiftModel = null;
 					downshiftCompactionPending = false;
 				}
-				refreshStatus(ctx, activeTokens);
+				refreshStatus(ctx, activeTokens, {
+					usageUnknown: hasUnconfirmedPostCompactionUsage(projection, branchEntries),
+				});
 				return;
 			}
 
@@ -735,7 +759,7 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 						asyncCompactor.takeReadyCandidate();
 						pendingDownshiftModel = null;
 						downshiftCompactionPending = false;
-						refreshStatus(ctx);
+						refreshStatus(ctx, undefined, { usageUnknown: true });
 						return {
 							compaction: {
 								summary: candidate.formattedSummary,
@@ -831,7 +855,7 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 			if (typeof pi?.appendEntry === "function") {
 				pi.appendEntry(WINDOW_STATE_CUSTOM_TYPE, windowState);
 			}
-			refreshStatus(ctx);
+			refreshStatus(ctx, undefined, { usageUnknown: true });
 		});
 
 		pi.on("turn_end", async (event: any, ctx: any) => {
@@ -846,7 +870,7 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 
 			// Avoid appending a duplicate compaction draft if another handler already added one.
 			if (Array.isArray(event?.entries) && event.entries.some((d: any) => d?.type === "compaction")) {
-				refreshStatus(ctx);
+				refreshStatus(ctx, undefined, { usageUnknown: true });
 				return undefined;
 			}
 
@@ -858,6 +882,7 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 			const branchEntries = getBranchEntries(ctx);
 			const projection = buildSimpleProjection(branchEntries);
 			const activeTokens = estimateActiveContextTokens(projection, branchEntries);
+			const usageUnknown = hasUnconfirmedPostCompactionUsage(projection, branchEntries);
 			const modelKey = formatModelKey(currentModel);
 
 			// 1. Install a ready background candidate immediately if still valid.
@@ -893,7 +918,7 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 
 			if (decision.action === "sync_compact" || decision.action === "model_downshift") {
 				if (activeCompactionToken !== null) {
-					refreshStatus(ctx, activeTokens);
+					refreshStatus(ctx, activeTokens, { usageUnknown });
 					return undefined;
 				}
 				asyncCompactor.cancel(decision.reason);
@@ -916,7 +941,7 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 					});
 
 					if (!result) {
-						refreshStatus(ctx, activeTokens);
+						refreshStatus(ctx, activeTokens, { usageUnknown });
 						return undefined;
 					}
 					if (sessionEpoch !== startEpoch) {
@@ -930,7 +955,7 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 						const message = error instanceof Error ? error.message : String(error);
 						notify(ctx, `Mid-turn compaction failed: ${message}`, "warning");
 					}
-					refreshStatus(ctx, activeTokens);
+					refreshStatus(ctx, activeTokens, { usageUnknown });
 					return undefined;
 				} finally {
 					if (activeCompactionToken === myToken) {
@@ -941,11 +966,11 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 
 			if (decision.action === "start_async") {
 				startBackgroundCompaction(ctx, branchEntries, projection, currentModel, resolved);
-				refreshStatus(ctx, activeTokens);
+				refreshStatus(ctx, activeTokens, { usageUnknown });
 				return undefined;
 			}
 
-			refreshStatus(ctx, activeTokens);
+			refreshStatus(ctx, activeTokens, { usageUnknown });
 			return undefined;
 		});
 
@@ -965,13 +990,14 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 			}
 
 			if (Array.isArray(event?.entries) && event.entries.some((d: any) => d?.type === "compaction")) {
-				refreshStatus(ctx);
+				refreshStatus(ctx, undefined, { usageUnknown: true });
 				return undefined;
 			}
 
 			let branchEntries = getBranchEntries(ctx);
 			let projection = buildSimpleProjection(branchEntries);
 			let activeTokens = estimateActiveContextTokens(projection, branchEntries);
+			let usageUnknown = hasUnconfirmedPostCompactionUsage(projection, branchEntries);
 			let modelKey = formatModelKey(currentModel);
 
 			// 1. Install ready background candidate immediately if valid.
@@ -1006,7 +1032,7 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 				decision.action === "model_downshift"
 			) {
 				if (activeCompactionToken !== null) {
-					refreshStatus(ctx, activeTokens);
+					refreshStatus(ctx, activeTokens, { usageUnknown });
 					return undefined;
 				}
 
@@ -1062,6 +1088,7 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 					branchEntries = getBranchEntries(ctx);
 					projection = buildSimpleProjection(branchEntries);
 					activeTokens = estimateActiveContextTokens(projection, branchEntries);
+					usageUnknown = hasUnconfirmedPostCompactionUsage(projection, branchEntries);
 					modelKey = formatModelKey(currentModel);
 					decision = evaluateCompactionTrigger({
 						phase: "post_turn",
@@ -1081,7 +1108,7 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 						decision.action !== "sync_compact" &&
 						decision.action !== "model_downshift"
 					) {
-						refreshStatus(ctx, activeTokens);
+						refreshStatus(ctx, activeTokens, { usageUnknown });
 						return undefined;
 					}
 				}
@@ -1106,7 +1133,7 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 					});
 
 					if (!result) {
-						refreshStatus(ctx, activeTokens);
+						refreshStatus(ctx, activeTokens, { usageUnknown });
 						return undefined;
 					}
 					if (sessionEpoch !== startEpoch) {
@@ -1120,7 +1147,7 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 						const message = error instanceof Error ? error.message : String(error);
 						notify(ctx, `Post-turn compaction failed: ${message}`, "warning");
 					}
-					refreshStatus(ctx, activeTokens);
+					refreshStatus(ctx, activeTokens, { usageUnknown });
 					return undefined;
 				} finally {
 					if (activeCompactionToken === myToken) {
@@ -1131,11 +1158,11 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 
 			if (decision.action === "start_async") {
 				startBackgroundCompaction(ctx, branchEntries, projection, currentModel, resolved);
-				refreshStatus(ctx, activeTokens);
+				refreshStatus(ctx, activeTokens, { usageUnknown });
 				return undefined;
 			}
 
-			refreshStatus(ctx, activeTokens);
+			refreshStatus(ctx, activeTokens, { usageUnknown });
 			return undefined;
 		});
 

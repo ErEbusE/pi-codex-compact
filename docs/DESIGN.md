@@ -1,96 +1,163 @@
-# pi-codex-compact 技术设计文档
+# pi-codex-compact（ORION）技术设计文档
 
-## 1. 目标与定位
-
-构建一个**完全不依赖 OpenAI 专有压缩服务、全 Provider 通用**的 Pi 自动上下文压缩插件（Pi Extension Package）。
-它融合 **OpenAI Codex CLI（本地/通用部分）的执行引擎与调度策略** 与 **Pi 原生的结构化摘要与近端连续性**：
-
-1. **缓存友好同前缀总结（取自 Codex Local）**：直接发送原样系统提示 + 工具定义 + 对话前缀，末尾追加结构化总结指令与 `toolChoice: "none"`，保留 `sessionId` 与 prompt cache 配置，最大化命中服务端 KV Cache。
-2. **双层防超窗退化（取自 Codex）**：
-   - **事前裁剪**：估算超过模型上下文窗口时，从尾部优先将超大 `toolResult` 替换为占位文本，尽量保住前半段缓存前缀。
-   - **事后成组去头重试**：若总结请求仍遇上下文溢出错误，从头部成组移除最旧历史（确保 `assistant(toolCall)` 与对应 `toolResult` 成对移除，防止 400 协议错误）后重试。
-   - **序列化文本兜底**：若某 Provider 拒绝同前缀或 `toolChoice: "none"`，自动回退为 Pi 风格的扁平化文本 transcript 总结。
-3. **精细触发与窗口状态机（取自 Codex）**：
-   - 比例上限 `min(autoCompactTokenLimit, floor(contextWindow * autoCompactPercent / 100))`（默认 90%），避免 1M 窗口模型直到 98.4% 才压缩。
-   - `BodyAfterPrefix` 模式：记录窗口首次服务端 `prefillBaselineTokens`，仅按本窗口净增长触发，避免大前缀导致的连续压缩抖动（thrashing）；同时由 `hardWindowPercent`（默认 95%）硬顶兜底。
-   - `PostTurn` 空闲预压缩：回合结束无后续工具调用且超过 `postTurnPercent`（默认 80%）时趁空闲压好。
-   - `ModelDownshift` 切模型前预压缩：从大窗口模型切到小窗口模型且当前上下文超新模型阈值时，先用旧模型压一次。
-4. **后台异步预压缩 + Live Suffix 原子安装（取自 Codex Async Compaction）**：
-   - 超过 `asyncThresholdPercent`（默认 75%）且未到硬顶时，后台单飞任务拷贝历史快照异步生成摘要，前台零阻塞。
-   - 完成后在下次 `turn_end` / `agent_before_settle` 边界校验快照一致性（仍在同一分支、期间未发生新 compaction、模型未降级），通过 Pi 的 `BoundaryResult` 原子写入 `CompactionEntryDraft`，并将 `firstKeptEntryId` 对齐到 live suffix 起点，确保并发期间新产生的回复与工具结果 100% 不丢失。
-5. **混合保留策略 + 100% Pi 原生兼容（融合 Pi + Codex）**：
-   - 通过 `firstKeptEntryId` 保留最近 `keepRecentTokens`（默认 12k）的完整交互后缀（含 assistant / toolCall / toolResult），防止 mid-turn 压缩后失忆；
-   - 从被压缩区间按 `retainedUserMessagesMaxTokens`（默认 4k）倒序提取历史用户原话锚点，以 `<retained-user-goals>` 块嵌入 `CompactionEntry.summary`；
-   - 累积确定性追踪 `<read-files>` 与 `<modified-files>`；
-   - **不在 `context` 钩子篡改消息列表**：零额外 Prompt Cache 失效、状态栏 Token 估算准确、禁用插件后 `pi --resume` 100% 原生可用。
+> - **Project**: `pi-codex-compact`（codename: **ORION**）
+> - **Status**: Active（活架构与契约规范）
+> - **Synced-Baseline**: `eb1e686`（2026-11-27）
+> - **Target-Runtime**: Pi v1.6.1 / Node `>=22`（原生 Type-Stripping，当前验证环境 Node 26）
+> - **SSOT-Pointers**: 类型契约见 `src/types.ts`；默认配置见 `src/config.ts`；用户配置与命令说明见 `README.md`
+> - **Owner**: Main Session（Architect / Integrator）
 
 ---
 
-## 2. 模块架构与职责
+## 1. 目标与核心不变量（Invariants）
 
-| 模块 | 职责 | 依赖规则 |
-|---|---|---|
-| `src/types.ts` | 全部共享结构化类型定义（单一事实源） | 零依赖，纯 TypeScript 类型 |
-| `src/config.ts` | 默认配置、全局/项目配置文件读取（`~/.pi/agent/codex-compact.json`、`.pi/codex-compact.json`）、环境变量覆盖、per-model 覆盖解析与校验 | 仅依赖 `node:fs`、`node:os`、`node:path`、`./types.ts` |
-| `src/token-window.ts` | 窗口状态机（`WindowState`）、基线更新、窗口推进、Token 估算辅助、`evaluateCompactionTrigger()` 触发决策器 | 仅依赖 `./types.ts` |
-| `src/history-retention.ts` | 合法切点查找（绝不切在 `toolResult`）、混合保留规划（`buildHybridRetentionPlan`）、历史用户原话锚点提取与预算截断、文件操作确定性累积追踪、最终摘要格式化（附带 `<retained-user-goals>` / `<read-files>` / `<modified-files>`） | 仅依赖 `./types.ts` |
-| `src/summarizer.ts` | 缓存友好同前缀请求构造、`convertAgentToLlmMessages`、事前大工具输出裁剪、上下文溢出错误识别、成组去头重试、增量更新 Prompt、防截断检查、序列化文本兜底降级 | 仅依赖 `./types.ts` |
-| `src/async-compactor.ts` | 后台单飞异步压缩管理器：启动条件防重、AbortController 生命周期、分支/版本一致性校验、live suffix 起点计算（`resolveAsyncInstall`）、取消清理 | 仅依赖 `./types.ts` |
-| `src/ui-status.ts` | TUI 状态栏渲染格式化、通知封装、`/codex-compact` 命令处理器（`status` / `now` / `toggle` / `config` / `reset-window`） | 仅依赖 `./types.ts` |
-| `src/index.ts` | Pi Extension 入口：绑定所有生命周期钩子（`session_start`, `model_select`, `before_agent_start`, `session_before_compact`, `session_compact`, `turn_end`, `agent_before_settle`, `session_shutdown`），并桥接 Pi 运行时 API | 可使用 `import type` 引用 `@earendil-works/pi-coding-agent`；将运行时操作通过适配器注入核心模块 |
+构建一个**完全不依赖 OpenAI 专有压缩服务、全 Provider 通用**的 Pi 自动上下文压缩插件（Pi Extension Package）。
+它融合 **OpenAI Codex CLI（本地/通用部分）的执行引擎与调度策略** 与 **Pi 原生的结构化摘要与近端连续性**，长期维护以下五项架构不变量：
+
+1. **缓存友好同前缀总结（Cache-Friendly Same-Prefix Summarization）**
+   - 直接复用原会话的系统前缀、工具定义与对话前缀，仅在末尾追加结构化总结指令，并保留 `sessionId`，`cacheRetention` 留空（`undefined`）以沿用宿主与 Provider 的默认缓存策略，最大化命中服务端 KV Cache。
+   - **保留 Pi 1.6.x 系统前缀**：`convertAgentMessagesToLlm(..., { preserveSystemMessages: true })` 原样保留前置与对话中的 `role: "system"`（含 `sections` / `toolsAdded`）；存在前置 system 消息时不再重复传顶层 `systemPrompt` / `tools`（若前置 system 缺失 `toolsAdded` 且传入了工具列表，则补充到前置 system 上）。
+   - **按需施加 `toolChoice: "none"`**：首次同前缀请求**不传 `toolChoice`**，以保持 `toolConfig` / `tool_choice` 与常规回合字节级一致（避免 Gemini / Bedrock / Anthropic 因切换 `toolChoice` 导致缓存失效）；仅当模型忽略提示实际返回 `stopReason === "toolUse"` 且存在已声明工具时，才追加 `toolChoice: "none"` 重试一次。
+   - **Pi v1.6.1 协议对齐**：`bashExecution`（含 `fullOutputError` 截断提示）、`custom`、`branchSummary`、`compactionSummary` 的 LLM 转换格式与 Pi v1.6.1 `convertToLlm` 保持一致，避免前缀分叉。
+2. **分层防超窗退化（Pre-Trim + Overflow Recovery + Serialized Fallback）**
+   - **事前尾部裁剪（`preTrimLargeToolResults`）**：计入系统消息（含 `sections` / `toolsAdded`）、工具定义、总结指令与 `summaryOutputReserveTokens` 开销；超出预算时从最新到最旧优先将超大 `toolResult` 替换为占位文本（绝不用更长占位文本替换短结果），尽量保住前半段缓存前缀。
+   - **超窗恢复优先级**：
+     - 当 `fallbackToSerializedTranscript: true`（默认）时，若同前缀请求遇到上下文溢出（或被 Provider 拒绝 / 返回截断或空摘要），直接切到覆盖完整 `messagesToSummarize` 的 `serialized_fallback`，避免静默丢弃最早历史；
+     - 当 `fallbackToSerializedTranscript: false` 时，遇到上下文溢出才触发最多 `maxOverflowDropRetries` 次**成组去头重试（`dropOldestMessageGroup`）**——保留前置 `system` 消息，成对移除 `assistant(toolCall)` 与对应 `toolResult`，并确保剩余对话以 `role: "user"` 开头，防止 400 协议错误。
+   - **中止不降级**：收到 `AbortSignal` 中止或 `stopReason === "aborted"` 时立即抛出 AbortError，绝不触发回退调用。
+3. **精细触发与窗口状态机（Proportional / BodyAfterPrefix / PostTurn / ModelDownshift）**
+   - 比例上限 `min(autoCompactTokenLimit, floor(contextWindow * autoCompactPercent / 100))`，避免大窗口模型过晚压缩。
+   - `body_after_prefix` 模式：锁定窗口首次服务端 `prefillBaselineTokens`，按本窗口净增长触发，避免大前缀导致连续压缩抖动（thrashing）；同时由 `hardWindowPercent` 硬顶兜底。
+   - `PostTurn` 空闲预压缩：回合完成且无后续排队工作、且达到 `postTurnPercent` 时趁空闲压好。
+   - `ModelDownshift` 降窗预压缩：从大窗口模型切到小窗口模型且当前上下文超过新模型阈值时，**用旧模型生成摘要，同时按新模型的保留预算（`retentionModel`）规划保留后缀**。
+4. **后台异步预压缩 + Live Suffix 原子安装（Speculative Async Compaction）**
+   - 达到 `asyncThresholdPercent` 且未到同步阈值时，后台单飞任务拷贝当前分支快照异步生成摘要，前台零阻塞；重复快照去重，新快照自动取消旧任务。
+   - 安装前由 `resolveAsyncInstall()` 严格校验一致性：同一分支（`snapshotLeafId` 仍在分支且前置条目未被篡改）、期间无新 compaction、无作用于快照前缀的 `context_edit`、模型未变化；同时由 `sessionEpoch` 防止 `session_start` / `session_tree` / `session_compact` / `session_shutdown` 发生在等待中途导致脏写入。
+   - 若计划为 retain-none 且并发期间产生了 live suffix，`firstKeptEntryId` 自动对齐到 live suffix 的合法起点（若开头是 `toolResult` 则回溯至对应 `assistant(toolCall)`，孤儿 `toolResult` 则判定候选失效），保证并发期间的新回复与工具结果 100% 不丢失。
+5. **混合保留策略 + 100% Pi 原生兼容（Hybrid Retention）**
+   - 合法切点校验（`isValidCutPointMessage`）：绝不切在 `toolResult`、`system`、`compactionSummary` 或 `error` / `aborted` / 空内容的 `assistant` 消息上。
+   - 通过 `firstKeptEntryId` 原样保留最近 `keepRecentTokens` 的完整交互后缀；从被压缩区间按 `retainedUserMessagesMaxTokens` 倒序提取历史用户原话锚点（过滤低信号确认/继续语并去重，最终按时间顺序输出），以 `<retained-user-goals>` 嵌入摘要。
+   - 确定性累积追踪 `<read-files>`（仅真实读文件工具，不含目录/搜索工具）与 `<modified-files>`（含解析 `codemode` 内的 `tools.read/write/edit` 调用）。
+   - **不在 `context` 钩子篡改消息列表**：零额外 Prompt Cache 失效、状态栏 Token 估算准确、禁用插件后 `pi --resume` 100% 原生可用。
+
+> 具体配置字段默认值与环境变量映射以 `src/config.ts` 和 `README.md` 为准，本文档不重复维护数值快照。
+
+---
+
+## 2. 模块架构与依赖边界
+
+| 模块 | 职责与核心导出 | 允许依赖 |
+| --- | --- | --- |
+| `src/types.ts` | 全部共享结构化类型契约（单一事实源） | 零依赖（纯 TypeScript 类型） |
+| `src/config.ts` | 默认配置、全局/项目配置读取与校验、环境变量覆盖、`modelOverrides` 深合并与每模型解析（`DEFAULT_CODEX_COMPACT_CONFIG`、`validateConfig`、`loadCodexCompactConfig`、`resolveModelCompactConfig`） | `node:fs`、`node:os`、`node:path`、`./types.ts` |
+| `src/token-window.ts` | 窗口状态机（`WindowState`）、基线记录、窗口推进、Token 估算与触发决策（`WINDOW_STATE_CUSTOM_TYPE`、`restoreWindowStateFromEntries`、`estimateActiveContextTokens`、`recordServerUsageBaseline`、`advanceWindowState`、`computeContextWindowStatus`、`evaluateCompactionTrigger`） | 仅 `./types.ts` |
+| `src/history-retention.ts` | 简易会话投影（含 `context_edit` / compaction `systemMessage` / `custom_message` / `branch_summary`）、合法切点查找、混合保留规划、用户原话锚点提取、文件操作累积追踪、最终摘要格式化（`buildSimpleProjection`、`isValidCutPointMessage`、`extractFileOperations`、`extractRetainedUserGoals`、`buildHybridRetentionPlan`、`formatCompactionSummary`） | `./token-window.ts`、`./types.ts` |
+| `src/summarizer.ts` | 缓存友好同前缀请求构造、Pi v1.6.1 兼容消息转换、事前大工具输出裁剪、上下文溢出识别、成组去头重试、增量更新 Prompt、截断/空响应/toolUse 校验、序列化文本兜底（`convertAgentMessagesToLlm`、`preTrimLargeToolResults`、`dropOldestMessageGroup`、`serializeMessagesForFallback`、`isContextOverflowErrorMessage`、`summarizeForCompaction`） | 仅 `./types.ts` |
+| `src/async-compactor.ts` | 后台单飞异步压缩生命周期、`AbortController` 管理、去重/取代/等待、分支与 live suffix 一致性校验（`AsyncCompactor`、`resolveAsyncInstall`） | 仅 `./types.ts` |
+| `src/ui-status.ts` | TUI 状态栏与详细报告格式化、`/codex-compact` 命令参数解析（`status` / `now` / `toggle` / `on` / `off` / `config` / `reset-window` / `help`） | 仅 `./types.ts` |
+| `src/index.ts` | Pi Extension 入口与适配器层：导出工厂 `createCodexCompactExtension(deps?)` 与默认实例，绑定 9 个生命周期钩子与 `/codex-compact` 命令，桥接 `ctx.modelRegistry.streamSimple` 与会话条目持久化 | 仅内部 `./*.ts`（采用结构化类型，零 `@earendil-works/*` 导入） |
+
+**依赖方向约束**：`types.ts` 位于最底层；`config` / `token-window` / `summarizer` / `async-compactor` / `ui-status` 互不循环依赖；`history-retention` 单向复用 `token-window` 的估算函数；`index.ts` 作为唯一装配层汇总所有核心模块。
 
 ---
 
 ## 3. Pi 生命周期事件编排（`src/index.ts`）
 
-1. **`session_start`**：
-   - 加载合并配置（`loadConfig(ctx.cwd)`）；
-   - 从 `ctx.sessionManager.getBranch()` 扫描自定义的 `codex-compact-window` custom entries 和已有 `compaction` entries，恢复 `WindowState`；
-   - 初始化 `lastModel`（若当前 `ctx.model` 存在）；
-   - 取消任何遗留的后台异步压缩任务；更新状态栏。
-2. **`model_select`**：
-   - 记录 `previousModel = event.previousModel`，若新模型窗口小于旧模型窗口且当前上下文超过新模型阈值，标记 `pendingDownshiftModel = event.previousModel`，并立即取消已过期模型对应的异步压缩任务；
-   - 若 `ctx.isIdle()`，可提示用户即将于下次发送前执行 ModelDownshift 压缩（或在 `before_agent_start` / `session_before_compact` 中透明执行，避免在 UI 切模型瞬间阻塞）。
-3. **`before_agent_start`**：
-   - 若存在 `pendingDownshiftModel` 且仍超新模型阈值，或者当前存在可立即安装的后台异步候选且状态有效，提醒或标记在 `session_before_compact` / `turn_end` 安装；
-   - 若 `pendingDownshiftModel` 触发压缩，利用 `ctx.compact()` 或标记 `preferredCompactionModel = pendingDownshiftModel` 交由 `session_before_compact` 使用旧模型执行压缩！
-4. **`session_before_compact`**（覆盖手动 `/compact`、Pi 自动 `threshold`、`overflow` 恢复）：
-   - 当 `config.enabled` 为 `true` 时接管：
-   - 若已有有效且匹配当前分支的后台异步候选（且非用户带 `customInstructions` 的手动压缩），**零延迟直接复用候选结果返回**；
-   - 否则取消后台任务，使用 `buildHybridRetentionPlan()` + `summarizeWithCacheFriendlyPrefix()` 生成摘要，返回 `{ compaction: { summary, firstKeptEntryId, tokensBefore, usage, details } }`；
-   - 若发生不可恢复错误（且非取消），记录警告并返回 `undefined` 以允许 Pi 内置默认压缩兜底，绝不弄坏会话。
-5. **`session_compact`**：
-   - 推进 `WindowState`（`windowNumber + 1`、清空 `prefillBaselineTokens`、记录 `lastCompactionLeafId`）；
-   - 通过 `pi.appendEntry("codex-compact-window", ...)` 持久化窗口状态；
-   - 取消任何旧的后台异步任务，刷新状态栏。
-6. **`turn_end`**（支持返回 `BoundaryResult`）：
-   - 若 `event.outcome !== "completed"`：跳过自动压缩（保留错误/中断交给 Pi 现有恢复机制）。
-   - 用 `event.message` 的有效 `usage` 更新 `WindowState.prefillBaselineTokens`（首次服务端观测锁定）。
-   - 先检查是否有**已完成的后台异步压缩候选**：
-     - 若有且 `resolveAsyncInstall()` 校验通过 → 直接通过 `return { entries: [...event.entries, compactionDraft] }` 原子落盘！
-   - 否则计算当前活跃 token，调用 `evaluateCompactionTrigger()`：
-     - `sync_compact`（mid-turn 达到比例/BodyAfterPrefix/硬顶）→ 同步调用 `buildHybridRetentionPlan` + `summarize`，通过 `BoundaryResult` 原子写入 `CompactionEntryDraft`；
-     - `start_async`（超过异步阈值且未达同步阈值）→ 启动后台单飞异步压缩任务，立即返回不阻塞当前 turn。
-7. **`agent_before_settle`**（回合彻底结束前的最终可操作边界）：
-   - 仅当 `event.outcome === "completed"` 且无排队消息时：
-   - 若后台异步压缩已完成且有效 → 原子安装；
-   - 若达到 `post_turn_compact` 阈值（如 80%）→ 趁空闲同步（或等待正在进行的后台压缩完成）并原子写入 `CompactionEntryDraft`；
-   - 若达到 `start_async` → 也可触发后台预压以便下一轮直接命中。
-8. **`session_shutdown`**：
-   - 中止所有进行中的后台 `AbortController`，清理定时器与状态。
+`src/index.ts` 通过单调递增的 `sessionEpoch`（防止跨分支/重载脏写入）和 `activeCompactionToken`（防止同会话并发重入）协调以下 9 个生命周期钩子：
+
+1. **`session_start`**
+   - 递增 `sessionEpoch`，调用 `loadCodexCompactConfig({ cwd, override })` 加载合并配置并记录 sources/warnings；
+   - 取消残留后台任务、清空降窗与活动压缩状态，调用 `restoreWindowStateFromEntries()` 从当前分支恢复 `WindowState`；
+   - 存在配置 warning 时提示用户，刷新状态栏。
+2. **`session_tree`**（分支切换 / 会话树导航）
+   - 递增 `sessionEpoch`，立即取消进行中或就绪的后台任务、清空 `pendingDownshiftModel`；
+   - 基于新分支条目重建 `WindowState` 并刷新状态栏。
+3. **`model_select`**
+   - 取消旧模型对应的后台异步任务，更新 `windowState.lastModel`；
+   - 若触发 `model_downshift`：记录 `pendingDownshiftModel = previousModel`；若 `ctx.isIdle()` 为真且 `ctx.compact` 可用，立即标记 `downshiftCompactionPending = true` 并调用 `ctx.compact()`（失败回调会复位标记，避免误影响后续手动压缩）；否则延迟到后续钩子执行。
+4. **`before_agent_start`**
+   - 若存在 `pendingDownshiftModel` 且插件启用，重新评估 `pre_turn` 触发条件：仍需降窗压缩则提示用户即将用旧模型压缩，不再超限则自动清除 `pendingDownshiftModel`；刷新状态栏。
+5. **`session_before_compact`**（接管手动 `/compact`、Pi 自动阈值与 `overflow` 恢复）
+   - 若无 `customInstructions` 且非降窗待压状态，先检查已就绪的异步候选：`resolveAsyncInstall()` 校验通过则**零延迟直接复用返回**；
+   - 否则取消后台任务，按需选择旧模型（降窗场景下同时以 `currentModel` 作为 `retentionModel`），受 `activeCompactionToken` 保护执行 `buildHybridRetentionPlan()` + `summarizeForCompaction()` + `formatCompactionSummary()`；
+   - 遇中止返回 `{ cancel: true }`；遇不可恢复错误记录警告并返回 `undefined`，交由 Pi 内置默认压缩兜底，绝不破坏会话。
+6. **`session_compact`**
+   - 递增 `sessionEpoch`，调用 `advanceWindowState()` 推进窗口号并清空基线，清空降窗与异步状态；
+   - 通过 `pi.appendEntry("codex-compact-window", windowState)` 持久化窗口状态并刷新状态栏。
+7. **`turn_end`**（支持返回 `BoundaryResult`）
+   - 仅当 `enabled` 且 `event.outcome === "completed"`、且 `event.entries` 中尚无 `compaction` 草稿时生效；
+   - 用首个有效 `assistant.usage` 调用 `recordServerUsageBaseline()` 锁定本窗口服务端基线；
+   - 优先尝试原子安装已就绪的后台异步候选；否则评估 `mid_turn` 触发器：
+     - `sync_compact` / `model_downshift` → 同步生成摘要，经 `sessionEpoch` 复核后通过 `BoundaryResult.entries` **同时原子写入 `compaction` 草稿与 `codex-compact-window` 自定义条目**；
+     - `start_async` → 启动后台单飞异步压缩，立即返回不阻塞当前回合。
+8. **`agent_before_settle`**（回合彻底结束前的最终边界）
+   - 仅当 `enabled`、`event.outcome === "completed"`、无排队 `pendingMessages` 且 `event.entries` 尚无 `compaction` 草稿时生效；
+   - 优先原子安装已就绪异步候选；否则评估 `post_turn` 触发器：
+     - `post_turn_compact` / `sync_compact` / `model_downshift` → 若已有非降窗的在途后台任务，先 `waitForPending(15_000)` 并核验 `sessionEpoch` 与 `resolveAsyncInstall()`；超时或失效则重新读取实时上下文并复评触发条件，仍满足时同步压缩并通过 `BoundaryResult.entries` 原子写入 `compaction` + `codex-compact-window`；
+     - `start_async` → 启动后台预压供下一轮命中。
+9. **`session_shutdown`**
+   - 递增 `sessionEpoch`，中止所有进行中的后台 `AbortController` 并清理状态。
 
 ---
 
-## 4. 硬性编码约束（Node 26 + Pi 运行时兼容）
+## 4. 硬性编码与测试约束
 
-1. **严格 TypeScript + Node 26 原生可执行（Type-Stripping 兼容）**：
-   - 所有相对路径导入必须带 `.ts` 扩展名；
-   - 纯类型导入必须使用 `import type { ... }`；
-   - **禁止**使用 TypeScript `enum`、`namespace`、构造函数参数属性（如 `constructor(private x: number)`）等非擦除语法；请使用 string union / `as const` 对象与显式字段声明。
-2. **宿主隔离原则**：
-   - `src/config.ts`、`src/token-window.ts`、`src/history-retention.ts`、`src/summarizer.ts`、`src/async-compactor.ts`、`src/ui-status.ts` 禁止任何对 `@earendil-works/*` 的运行时 import；
-   - 仅 `src/index.ts` 可 `import type`（及可选动态/安全桥接）Pi 类型，且 `src/index.ts` 必须导出一个可被单测直接注入 mock `pi` 的工厂函数（如 `export function createCodexCompactExtension(deps?)` 和 `export default createCodexCompactExtension()`）。
-3. **测试标准**：
-   - 使用 Node 内置 `node:test` 与 `node:assert/strict`；
-   - `npm test`（即 `node --test test/*.test.ts`）必须 100% 通过且耗时 < 3 秒；
-   - `npm run smoke` 必须能在真实 `pi -e ./src/index.ts` 进程下加载无报错。
+1. **Node `>=22` 原生 TypeScript（Type-Stripping）兼容**
+   - 相对路径导入必须带 `.ts` 扩展名；
+   - 纯类型导入必须使用 `import type { ... }`（`tsconfig.json` 启用 `verbatimModuleSyntax: true`）；
+   - **禁止**使用 `enum`、`namespace`、构造函数参数属性（`constructor(private x: number)`）等非擦除语法；统一使用 string union / `as const` 与显式字段声明。
+2. **宿主隔离与可测性**
+   - `src/` 下全部核心模块禁止运行时导入 `@earendil-works/*`；当前 `src/index.ts` 亦完全基于 `src/types.ts` 结构化类型运行，确保所有单测与集成测试可在纯 Node 进程下直接执行；
+   - `src/index.ts` 必须保持可依赖注入的工厂签名 `createCodexCompactExtension(deps?)`，以便模拟 `pi` / `ctx` / `summarize` / `now`。
+3. **验证门禁**
+   - 单元测试使用 Node 内置 `node:test` + `node:assert/strict`，`npm test`（`node --test test/*.test.ts`）必须 100% 通过且保持秒级完成；
+   - 端到端冒烟 `npm run smoke`（`scripts/smoke-test.mjs`）验证真实 `pi -e ./src/index.ts` 干净加载与真实 post-turn 压缩 JSONL 持久化（含 `compaction`、`codex-compact-window` 与 `<retained-user-goals>`）。
+
+---
+
+## 5. 扩展点约定（Extension Points）
+
+面向后续迭代，新增能力应遵循以下稳定扩展路径，避免破坏现有不变量：
+
+| 扩展场景 | 规范改动路径 |
+| --- | --- |
+| 新增配置项或每模型覆盖 | 1) `src/types.ts` 扩展 `CodexCompactConfig` / `ModelCompactOverride` → 2) `src/config.ts` 补充默认值、校验与环境变量映射 → 3) 补齐 `test/config.test.ts` → 4) 同步 `README.md`（若改变核心行为再同步本文档） |
+| 新增触发阶段或触发策略 | 1) `src/types.ts` 扩展 `TriggerPhase` / `TriggerAction` → 2) `src/token-window.ts` 在 `evaluateCompactionTrigger()` 中明确优先级 → 3) `src/index.ts` 编排调用并遵守 `sessionEpoch` 与 `activeCompactionToken` 守卫 |
+| 新增消息角色或对齐新 Pi 协议 | 1) `src/types.ts` 补齐结构化字段 → 2) 同步更新 `src/history-retention.ts`（投影/切点）、`src/token-window.ts`（估算）与 `src/summarizer.ts`（`convertAgentMessagesToLlm` / 序列化）→ 3) 增加 Pi 协议对齐单测 |
+| 新增文件/目标过滤规则 | 在 `src/history-retention.ts` 增量维护工具白名单与低信号短语表，确保不引入误报或遗漏 `codemode` 嵌套调用 |
+| 新增 Slash 子命令或状态字段 | 1) `src/ui-status.ts` 扩展 `CodexCompactSubcommand`、解析与帮助文本 → 2) `src/index.ts` 接入处理分支 → 3) 同步 `README.md` 与本文档第 2 节 |
+
+---
+
+## 6. 关键设计决策日志（Decision Log）
+
+> 仅记录“推翻初始设计或影响核心不变量”的架构决策，避免后人重复踩坑。正文始终描述**现行设计**，被废弃方案只在此保留一行原因。
+
+| 日期 | 基线提交 | 决策与取舍 |
+| --- | --- | --- |
+| 2026-11-25 | `6e339d8` | **多模型评审强化**：超窗且 `fallbackToSerializedTranscript: true` 时优先切换覆盖全量区间的序列化兜底而非先丢弃最早历史；新增 `session_tree` 钩子与 `sessionEpoch` / `activeCompactionToken` 竞态守卫；降窗压缩改用旧模型总结 + 新模型保留预算；异步安装增加 `context_edit` 脏前缀检测与 `toolResult` 回溯；修复 `__proto__` 配置污染。 |
+| 2026-11-25 | `008a678` | **保留 Pi 1.6 系统前缀**：`convertAgentMessagesToLlm` 新增 `preserveSystemMessages` 选项，原样透传前置与对话中 `role: "system"`（含 `sections` / `toolsAdded`），避免破坏 Prompt Cache 前缀；增强 `codemode` 文件提取与 `isValidCutPointMessage` 过滤。 |
+| 2026-11-25 | `ba0b2b9` | **初始同前缀请求省略 `toolChoice`**：废弃“首请求强制 `toolChoice: "none"`”的初始设计，因 Gemini / Bedrock / Anthropic 变更 `toolChoice` 会导致 KV Cache 失效；改为仅在模型误返回 `stopReason: "toolUse"` 时才带 `toolChoice: "none"` 重试一次。同时收窄 `READ_TOOL_NAMES` 并扩充低信号用户消息过滤表。 |
+| 2026-11-27 | `ec55143` | **Pi v1.6.1 协议对齐**：对齐 `bashExecution` 文本格式、`fullOutputError` 截断提示、`branchSummary` / `compactionSummary` 包装结构及 `request_too_large` 边界正则，保持同前缀消息与宿主字节级一致。 |
+
+---
+
+## 7. 文档可持续更新机制
+
+1. **职责边界（防膨胀、防重复）**
+   - 本文档只记录**架构不变量、模块依赖边界、生命周期编排、编码约束、扩展点与关键决策**；
+   - 不抄写完整配置表、环境变量表或实时测试数量——这些分别以 `src/config.ts` / `README.md` / `npm test` 为单一事实源。
+2. **事件驱动同步触发器（满足任一条即须同步本文档）**
+   - 新增/删除/重命名 `src/` 模块或调整模块间依赖；
+   - 增删 Pi 生命周期钩子、Slash 子命令或持久化 custom entry 类型；
+   - 修改核心不变量（缓存前缀策略、超窗恢复优先级、异步安装校验、保留/切点规则）；
+   - 升级目标 Pi 宿主版本或 Node / Type-Stripping 约束；
+   - 推翻既有设计或做出重要架构取舍（更新正文并向第 6 节追加一行 Decision Log）。
+   - *不触发更新*：纯内部重构、单测补齐、不影响契约与不变量的局部 bugfix。
+3. **防漂移增量巡检**
+   - 每次同步必须更新顶部 `Synced-Baseline`（当前提交短 hash 与日期）；
+   - 巡检文档漂移时运行：
+     ```bash
+     git log <Synced-Baseline>..HEAD --oneline -- src/ package.json tsconfig.json
+     ```
+   - 在版本发布前或每轮多模型 Code Review 归档前，由主会话执行一次漂移巡检并完成收口。

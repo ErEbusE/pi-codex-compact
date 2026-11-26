@@ -3,8 +3,8 @@
  * Standardized Pi sub-worker dispatcher for pi-codex-compact.
  *
  * Usage:
- *   node scripts/dispatch-worker.mjs --worker <neon|hydrogen|flash> [--thinking <medium|high>] --task-file <path> [--name <label>] [--timeout <sec>]
- *   node scripts/dispatch-worker.mjs --worker <neon|hydrogen|flash> --prompt "<text>" [--name <label>]
+ *   node scripts/dispatch-worker.mjs --worker <neon|hydrogen|hydrogen-agy|flash> [--thinking <medium|high>] --task-file <path> [--name <label>] [--timeout <sec>]
+ *   node scripts/dispatch-worker.mjs --worker <neon|hydrogen|hydrogen-agy|flash> --prompt "<text>" [--name <label>]
  */
 
 import { spawn } from "node:child_process";
@@ -20,6 +20,11 @@ const WORKER_PRESETS = {
 	hydrogen: {
 		provider: "magpie",
 		model: "google/models/gemini-4-hydrogen",
+		defaultThinking: "high",
+	},
+	"hydrogen-agy": {
+		provider: "magpie",
+		model: "agy-cli/gemini-4-hydrogen",
 		defaultThinking: "high",
 	},
 	flash: {

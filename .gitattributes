@@ -1,0 +1,19 @@
+# ORION line-ending policy
+#
+# Force LF both in the index and in the working tree, so Windows checkouts
+# match Linux/macOS and `git diff` stops reporting
+# "LF will be replaced by CRLF the next time Git touches it".
+# This makes `core.autocrlf` irrelevant for these files: an explicit
+# `eol=lf` attribute outranks `autocrlf` on the checkout path.
+* text=auto eol=lf
+
+# Binary assets must never be normalized or diffed as text.
+*.png  binary
+*.jpg  binary
+*.jpeg binary
+*.gif  binary
+*.ico  binary
+*.webp binary
+*.pdf  binary
+*.zip  binary
+*.gz   binary

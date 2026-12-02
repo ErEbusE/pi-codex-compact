@@ -2,6 +2,11 @@
   "name": "pi-codex-compact",
   "version": "0.1.0",
   "description": "Provider-agnostic Codex-inspired auto-compaction extension for Pi: cache-friendly same-prefix summarization, speculative async compaction, BodyAfterPrefix/PostTurn/ModelDownshift triggers, and hybrid retention.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ErEbusE/pi-codex-compact.git"
+  },
   "type": "module",
   "keywords": [
     "pi-package",

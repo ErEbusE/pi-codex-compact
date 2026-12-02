@@ -1,9 +1,6 @@
 # pi-codex-compact
 
-<p align="center">
-  <a href="./LICENSE"><img alt="License: MIT" src="https://img.shields.io/github/license/ErEbusE/pi-codex-compact?label=license&color=blue"></a>
-  <img alt="Node >= 22.0.0" src="https://img.shields.io/badge/node-%3E%3D22.0.0-brightgreen">
-</p>
+[![License: MIT](https://img.shields.io/github/license/ErEbusE/pi-codex-compact?label=license&color=blue)](./LICENSE)
 
 一个 **provider-agnostic** 的 Pi 自动上下文压缩扩展（Pi Extension Package），借鉴 OpenAI Codex CLI 的本地压缩调度策略，但**完全不依赖 OpenAI 的 hosted compaction service**。
 

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -98,11 +98,19 @@ function createMockPiHarness(options: {
 	systemPrompt?: string;
 	tools?: ToolLike[];
 	events?: MockEventBus;
+	nativeAutoCompact?: boolean;
 	onStreamSimple?: (call: RecordedStreamCall) => Promise<AssistantLikeMessage>;
 } = {}) {
 	const tempDir = mkdtempSync(join(tmpdir(), "pi-codex-compact-int-"));
 	const handlers = new Map<string, Array<(event: any, ctx: any) => any>>();
-	const commands = new Map<string, { description?: string; handler: (args: string, ctx: any) => Promise<void> }>();
+	const commands = new Map<
+		string,
+		{
+			description?: string;
+			getArgumentCompletions?: (prefix: string) => unknown;
+			handler: (args: string, ctx: any) => Promise<void>;
+		}
+	>();
 	const branchEntries: SessionEntryLike[] = [];
 	const streamCalls: RecordedStreamCall[] = [];
 	const notifications: Array<{ message: string; level: string }> = [];
@@ -110,6 +118,8 @@ function createMockPiHarness(options: {
 	const compactCalls: Array<{ customInstructions?: string } | undefined> = [];
 	let idSeq = 0;
 	let idle = true;
+	let shutdownEmitted = false;
+	let nativeAutoCompact = options.nativeAutoCompact ?? true;
 	let currentModel: ModelLike | undefined = options.model ?? {
 		provider: "openai",
 		id: "gpt-5",
@@ -322,7 +332,11 @@ function createMockPiHarness(options: {
 		},
 		registerCommand(
 			name: string,
-			cmd: { description?: string; handler: (args: string, ctx: any) => Promise<void> },
+			cmd: {
+				description?: string;
+				getArgumentCompletions?: (prefix: string) => unknown;
+				handler: (args: string, ctx: any) => Promise<void>;
+			},
 		) {
 			commands.set(name, cmd);
 		},
@@ -335,10 +349,18 @@ function createMockPiHarness(options: {
 		getAllTools() {
 			return tools;
 		},
+		getSettings() {
+			return {
+				compaction: {
+					enabled: nativeAutoCompact,
+				},
+			};
+		},
 	};
 
 	const extension = createCodexCompactExtension({
 		configOverride: options.configOverride,
+		agentDir: tempDir,
 		now: () => fakeNow++,
 	});
 	extension(pi);
@@ -346,6 +368,8 @@ function createMockPiHarness(options: {
 	return {
 		ctx,
 		pi,
+		tempDir,
+		commands,
 		branchEntries,
 		streamCalls,
 		notifications,
@@ -355,6 +379,16 @@ function createMockPiHarness(options: {
 		appendCustomEntry,
 		setIdle(value: boolean) {
 			idle = value;
+		},
+		setNativeAutoCompact(value: boolean, writeSettingsFile = false) {
+			nativeAutoCompact = value;
+			if (writeSettingsFile) {
+				writeFileSync(
+					join(tempDir, "settings.json"),
+					JSON.stringify({ compaction: { enabled: value } }),
+					"utf8",
+				);
+			}
 		},
 		failNextCompact(error: Error) {
 			nextCompactError = error;
@@ -464,6 +498,7 @@ function createMockPiHarness(options: {
 			});
 		},
 		async emitSessionShutdown() {
+			shutdownEmitted = true;
 			return await emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
 		},
 		async runCommand(name: string, args = "") {
@@ -472,6 +507,12 @@ function createMockPiHarness(options: {
 			await cmd.handler(args, ctx);
 		},
 		cleanup() {
+			if (!shutdownEmitted) {
+				shutdownEmitted = true;
+				for (const handler of handlers.get("session_shutdown") ?? []) {
+					handler({ type: "session_shutdown", reason: "quit" }, ctx);
+				}
+			}
 			rmSync(tempDir, { recursive: true, force: true });
 		},
 	};
@@ -838,20 +879,35 @@ describe("pi-codex-compact extension integration", () => {
 		}
 	});
 
-	it("7. /codex-compact slash command handles status, toggle, off, on, reset-window, now, config, and help", async () => {
+	it("7. /codex-compact slash command separates extension toggle, session auto-compact switch, status, reset-window, help, and completions", async () => {
 		const h = createMockPiHarness({
 			model: { provider: "openai", id: "gpt-5", contextWindow: 100_000 },
 			configOverride: {
 				scope: "body_after_prefix",
 				autoCompactPercent: 90,
 				asyncEnabled: false,
+				keepRecentTokens: 100,
 			},
 		});
 		try {
 			await h.emitSessionStart();
 
+			// Argument completions are registered
+			const cmdDef = h.commands.get("codex-compact");
+			assert.ok(typeof cmdDef?.getArgumentCompletions === "function");
+			const rootCompletions = cmdDef!.getArgumentCompletions!("") as Array<{ value: string }>;
+			assert.deepEqual(
+				rootCompletions.map((i) => i.value),
+				["auto", "status", "reset-window", "help"],
+			);
+			const autoCompletions = cmdDef!.getArgumentCompletions!("auto ") as Array<{ value: string }>;
+			assert.deepEqual(
+				autoCompletions.map((i) => i.value),
+				["auto on", "auto off"],
+			);
+
 			// Record baseline via turn_end
-			h.appendMessage({ role: "user", content: "Hello", timestamp: 1 });
+			h.appendMessage({ role: "user", content: "Hello " + "x".repeat(1200), timestamp: 1 });
 			const msg: AssistantLikeMessage = {
 				role: "assistant",
 				content: [{ type: "text", text: "Hi" }],
@@ -862,28 +918,38 @@ describe("pi-codex-compact extension integration", () => {
 			h.appendMessage(msg);
 			await h.emitTurnEnd({ message: msg });
 
-			// status
+			// status includes extension/auto-compact state and config sources
 			await h.runCommand("codex-compact", "status");
-			assert.match(h.notifications[h.notifications.length - 1].message, /Codex Compact status/);
-			assert.match(h.notifications[h.notifications.length - 1].message, /baseline 25000/);
+			const statusMsg = h.notifications[h.notifications.length - 1].message;
+			assert.match(statusMsg, /Codex Compact status/);
+			assert.match(statusMsg, /Extension: enabled/);
+			assert.match(statusMsg, /Auto-compact: on \(Pi \/settings\)/);
+			assert.match(statusMsg, /baseline 25000/);
+			assert.match(statusMsg, /Config sources:/);
 
-			// off
-			await h.runCommand("codex-compact", "off");
-			assert.equal(h.statusByKey.get(STATUS_KEY), "25.2%/100k (off 0)");
-			assert.match(h.notifications[h.notifications.length - 1].message, /disabled/i);
+			// auto off: extension stays enabled (handles manual /compact), status omits `auto`, native threshold is cancelled
+			await h.runCommand("codex-compact", "auto off");
+			assert.equal(h.statusByKey.get(STATUS_KEY), "25.2%/100k (0)");
+			const cancelledThreshold = await h.emitSessionBeforeCompact({ reason: "threshold" });
+			assert.deepEqual(cancelledThreshold, { cancel: true });
+			const manualWhileAutoOff = await h.emitSessionBeforeCompact({ reason: "manual" });
+			assert.ok(manualWhileAutoOff?.compaction, "Manual /compact still handled by Codex Compact when auto is off");
 
-			// While off, session_before_compact yields undefined so Pi built-in fallback applies
+			// auto (no arg) toggles back on; auto on explicitly enables
+			await h.runCommand("codex-compact", "auto");
+			assert.equal(h.statusByKey.get(STATUS_KEY), "25.2%/100k (auto 0)");
+			await h.runCommand("codex-compact", "auto on");
+			assert.equal(h.statusByKey.get(STATUS_KEY), "25.2%/100k (auto 0)");
+
+			// Bare /codex-compact toggles extension off -> hands display and compaction back to Pi built-in
+			await h.runCommand("codex-compact", "");
+			assert.equal(h.statusByKey.get(STATUS_KEY), undefined);
+			assert.match(h.notifications[h.notifications.length - 1].message, /disabled.*Pi built-in/i);
 			const bypassed = await h.emitSessionBeforeCompact({ reason: "manual" });
 			assert.equal(bypassed, undefined);
 
-			// on
-			await h.runCommand("codex-compact", "on");
-			assert.equal(h.statusByKey.get(STATUS_KEY), "25.2%/100k (auto 0)");
-
-			// toggle -> off, toggle -> on
-			await h.runCommand("codex-compact", "toggle");
-			assert.equal(h.statusByKey.get(STATUS_KEY), "25.2%/100k (off 0)");
-			await h.runCommand("codex-compact", "toggle");
+			// Bare /codex-compact toggles extension back on
+			await h.runCommand("codex-compact", "");
 			assert.equal(h.statusByKey.get(STATUS_KEY), "25.2%/100k (auto 0)");
 
 			// reset-window clears baseline and persists window custom entry
@@ -895,16 +961,10 @@ describe("pi-codex-compact extension integration", () => {
 			const latestWindow = windowCustomEntries[windowCustomEntries.length - 1].data as WindowState;
 			assert.equal(latestWindow.prefillBaselineTokens, null);
 
-			// now with custom instructions triggers ctx.compact({ customInstructions })
-			await h.runCommand("codex-compact", "now preserve migration notes");
-			assert.equal(h.compactCalls.length, 1);
-			assert.deepEqual(h.compactCalls[0], { customInstructions: "preserve migration notes" });
-			await h.flushCompactions();
-
-			// config & help
-			await h.runCommand("codex-compact", "config");
-			assert.match(h.notifications[h.notifications.length - 1].message, /Config sources:/);
+			// help (and removed subcommands)
 			await h.runCommand("codex-compact", "help");
+			assert.match(h.notifications[h.notifications.length - 1].message, /Usage: \/codex-compact/);
+			await h.runCommand("codex-compact", "now");
 			assert.match(h.notifications[h.notifications.length - 1].message, /Usage: \/codex-compact/);
 
 			// session_tree and session_shutdown execute cleanly
@@ -953,7 +1013,7 @@ describe("pi-codex-compact extension integration", () => {
 
 			// Pending downshift flag was reset by onError, so a manual /compact uses the
 			// current (small) model instead of the stale larger downshift model.
-			await h.runCommand("codex-compact", "now");
+			h.ctx.compact();
 			assert.equal(h.compactCalls.length, 2);
 			await h.flushCompactions();
 			assert.equal(h.streamCalls.length, 1);
@@ -1172,20 +1232,34 @@ describe("pi-codex-compact extension integration", () => {
 				color: "warning",
 			});
 
-			// Turn off auto-compact at 62% -> falls back to native dim color and shows (off 0)
-			await hA.runCommand("codex-compact", "off");
-			assert.equal(hA.statusByKey.get(STATUS_KEY), "62.0%/1.0M (off 0)");
-			const updatesAfterOff = busA.emitted.filter((e) => e.event === CUSTOM_FOOTER_EVENTS.update);
-			assert.equal(updatesAfterOff.length, 2);
-			assert.deepEqual(updatesAfterOff[1].payload, {
+			// Turn off auto-compact at 62% -> falls back to native dim color and shows (0) while staying registered
+			await hA.runCommand("codex-compact", "auto off");
+			assert.equal(hA.statusByKey.get(STATUS_KEY), "62.0%/1.0M (0)");
+			const updatesAfterAutoOff = busA.emitted.filter((e) => e.event === CUSTOM_FOOTER_EVENTS.update);
+			assert.equal(updatesAfterAutoOff.length, 2);
+			assert.deepEqual(updatesAfterAutoOff[1].payload, {
 				id: CUSTOM_FOOTER_ITEM_ID,
 				color: "dim",
 			});
 
+			// Toggle extension off -> unregisters from pi-custom-footer (restores native context) and clears status
+			await hA.runCommand("codex-compact", "");
+			assert.equal(hA.statusByKey.get(STATUS_KEY), undefined);
+			const unregistersAfterDisable = busA.emitted.filter((e) => e.event === CUSTOM_FOOTER_EVENTS.unregister);
+			assert.equal(unregistersAfterDisable.length, 1);
+			assert.deepEqual(unregistersAfterDisable[0].payload, { id: CUSTOM_FOOTER_ITEM_ID });
+
+			// Toggle extension back on -> re-registers with pi-custom-footer
+			await hA.runCommand("codex-compact", "");
+			assert.equal(hA.statusByKey.get(STATUS_KEY), "62.0%/1.0M (0)");
+			const registersAfterReenable = busA.emitted.filter((e) => e.event === CUSTOM_FOOTER_EVENTS.register);
+			assert.equal(registersAfterReenable.length, 2);
+
 			// Shutdown unregisters the footer item cleanly
 			await hA.emitSessionShutdown();
-			const unregister = busA.emitted.find((e) => e.event === CUSTOM_FOOTER_EVENTS.unregister);
-			assert.deepEqual(unregister?.payload, { id: CUSTOM_FOOTER_ITEM_ID });
+			const unregistersAfterShutdown = busA.emitted.filter((e) => e.event === CUSTOM_FOOTER_EVENTS.unregister);
+			assert.equal(unregistersAfterShutdown.length, 2);
+			assert.deepEqual(unregistersAfterShutdown[1].payload, { id: CUSTOM_FOOTER_ITEM_ID });
 		} finally {
 			hA.cleanup();
 		}
@@ -1284,10 +1358,14 @@ describe("pi-codex-compact extension integration", () => {
 				.at(-1)?.payload as { color?: string } | undefined;
 			assert.equal(lastColorAfterCompact?.color, "dim");
 
-			// Toggling off/on, running status, or resuming still keeps ?/100k until a valid assistant responds
-			await h.runCommand("codex-compact", "off");
-			assert.equal(h.statusByKey.get(STATUS_KEY), "?/100k (off 1)");
-			await h.runCommand("codex-compact", "on");
+			// Toggling auto off/on, disabling/re-enabling extension, or resuming still keeps ?/100k until a valid assistant responds
+			await h.runCommand("codex-compact", "auto off");
+			assert.equal(h.statusByKey.get(STATUS_KEY), "?/100k (1)");
+			await h.runCommand("codex-compact", "auto on");
+			assert.equal(h.statusByKey.get(STATUS_KEY), "?/100k (auto 1)");
+			await h.runCommand("codex-compact", "");
+			assert.equal(h.statusByKey.get(STATUS_KEY), undefined);
+			await h.runCommand("codex-compact", "");
 			assert.equal(h.statusByKey.get(STATUS_KEY), "?/100k (auto 1)");
 			await h.emitSessionStart();
 			assert.equal(h.statusByKey.get(STATUS_KEY), "?/100k (auto 1)");
@@ -1503,6 +1581,84 @@ describe("pi-codex-compact extension integration", () => {
 			} finally {
 				hMid.cleanup();
 			}
+		} finally {
+			h.cleanup();
+		}
+	});
+
+	it("16. follows Pi native Auto-compact setting and syncs status bar via fs.watch when settings.json changes", async () => {
+		const bus = createMockEventBus();
+		bus.on(CUSTOM_FOOTER_EVENTS.discover, () => {
+			bus.emit(CUSTOM_FOOTER_EVENTS.ready, { version: 1 });
+		});
+
+		const h = createMockPiHarness({
+			model: { provider: "openai", id: "gpt-5", contextWindow: 100_000 },
+			nativeAutoCompact: false,
+			configOverride: {
+				postTurnPercent: 60,
+				autoCompactPercent: 80,
+				hardWindowPercent: 95,
+				asyncEnabled: false,
+				keepRecentTokens: 500,
+			},
+			events: bus,
+		});
+		try {
+			await h.emitSessionStart();
+			// Follows Pi native Auto-compact = false immediately at startup
+			assert.equal(h.statusByKey.get(STATUS_KEY), "0.0%/100k (0)");
+
+			// Context reaches 65% (above postTurnPercent=60%, below native 70%) -> no auto-compaction fires
+			h.appendMessage({ role: "user", content: "Heavy task " + "w".repeat(4_000), timestamp: 1 });
+			const msg: AssistantLikeMessage = {
+				role: "assistant",
+				content: [{ type: "text", text: "Completed step" }],
+				stopReason: "stop",
+				usage: makeUsage(64_800, 200),
+				timestamp: 2,
+			};
+			h.appendMessage(msg);
+			await h.emitTurnEnd({ message: msg, canContinue: false });
+			assert.equal(h.statusByKey.get(STATUS_KEY), "65.0%/100k (0)");
+
+			const settledWhileOff = await h.emitAgentBeforeSettle();
+			assert.equal(settledWhileOff, undefined);
+			assert.equal(h.streamCalls.length, 0);
+
+			// Session override `/codex-compact auto on` enables auto-compact for this session without touching Pi settings
+			await h.runCommand("codex-compact", "auto on");
+			assert.equal(h.statusByKey.get(STATUS_KEY), "65.0%/100k (auto 0)");
+
+			// Simulate user toggling Pi /settings Auto-compact -> true (writes settings.json in agentDir)
+			// First switch back via session override to off, then change native to true to verify fs.watch clears override and updates status/color!
+			await h.runCommand("codex-compact", "auto off");
+			assert.equal(h.statusByKey.get(STATUS_KEY), "65.0%/100k (0)");
+
+			h.setNativeAutoCompact(true, true);
+			// Wait for debounced OS fs.watch event (50ms debounce)
+			const deadline = Date.now() + 2_000;
+			while (
+				h.statusByKey.get(STATUS_KEY) !== "65.0%/100k (auto 0)" &&
+				Date.now() < deadline
+			) {
+				await new Promise((r) => setTimeout(r, 25));
+			}
+			assert.equal(
+				h.statusByKey.get(STATUS_KEY),
+				"65.0%/100k (auto 0)",
+				"fs.watch on settings.json should sync Pi /settings change and clear prior session override",
+			);
+
+			const lastColorUpdate = bus.emitted
+				.filter((e) => e.event === CUSTOM_FOOTER_EVENTS.update)
+				.at(-1)?.payload as { color?: string } | undefined;
+			assert.equal(lastColorUpdate?.color, "warning");
+
+			// Now post_turn auto-compaction fires cleanly
+			const settledAfterSync = await h.emitAgentBeforeSettle();
+			assert.ok(settledAfterSync?.entries?.length === 2);
+			assert.equal(h.streamCalls.length, 1);
 		} finally {
 			h.cleanup();
 		}

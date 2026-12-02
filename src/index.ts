@@ -6,6 +6,9 @@
  * so unit and integration tests can execute directly under Node's test runner.
  */
 
+import { watch as watchFs, type FSWatcher } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { AsyncCompactor, resolveAsyncInstall } from "./async-compactor.ts";
 import {
 	DEFAULT_CODEX_COMPACT_CONFIG,
@@ -59,6 +62,7 @@ import {
 	formatCommandHelp,
 	formatDetailedStatusReport,
 	formatStatusBarText,
+	getCodexCompactArgumentCompletions,
 	parseCodexCompactCommandArgs,
 	resolveStatusBarColor,
 } from "./ui-status.ts";
@@ -66,6 +70,7 @@ import type { StatusBarColor } from "./ui-status.ts";
 
 export interface CodexCompactExtensionDeps {
 	configOverride?: Partial<CodexCompactConfig>;
+	agentDir?: string;
 	now?: () => number;
 	summarize?: typeof summarizeForCompaction;
 }
@@ -149,14 +154,139 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 		let pendingDownshiftModel: ModelLike | null = null;
 		let downshiftCompactionPending = false;
 		let runtimeEnabledOverride: boolean | null = null;
+		let runtimeAutoCompactOverride: boolean | null = null;
+		let lastObservedNativeAutoCompact: boolean | undefined = undefined;
+		let nativeAutoCompactInitialized = false;
+		let lastSettingsSyncCtx: any = null;
+		let settingsWatcher: FSWatcher | null = null;
+		let settingsWatchDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 		let lastStatus: ContextWindowStatus | undefined = undefined;
 		let activeCompactionToken: symbol | null = null;
 		let sessionEpoch = 0;
 
 		let customFooterDetected = false;
+		let customFooterRegistered = false;
 		let customFooterReadyUnsub: (() => void) | null = null;
 		let lastFooterColor: StatusBarColor = "dim";
 		let lastPushedFooterColor: StatusBarColor | null = null;
+
+		function resolveAgentDir(): string {
+			if (deps?.agentDir) {
+				return deps.agentDir;
+			}
+			const envAgentDir = process.env.PI_CODING_AGENT_DIR?.trim();
+			return envAgentDir ? envAgentDir : join(homedir(), ".pi", "agent");
+		}
+
+		function readNativeAutoCompactEnabled(): boolean | undefined {
+			if (typeof pi?.getSettings !== "function") {
+				return undefined;
+			}
+			try {
+				const settings = pi.getSettings();
+				const enabled = settings?.compaction?.enabled;
+				return typeof enabled === "boolean" ? enabled : undefined;
+			} catch {
+				return undefined;
+			}
+		}
+
+		function syncNativeAutoCompactSetting(): boolean {
+			const current = readNativeAutoCompactEnabled();
+			if (!nativeAutoCompactInitialized) {
+				lastObservedNativeAutoCompact = current;
+				nativeAutoCompactInitialized = true;
+				return false;
+			}
+			if (current === lastObservedNativeAutoCompact) {
+				return false;
+			}
+			lastObservedNativeAutoCompact = current;
+			// Explicit Pi /settings change supersedes any prior session-level auto override.
+			runtimeAutoCompactOverride = null;
+			if (current === false) {
+				asyncCompactor.cancel("native_auto_compact_disabled");
+				pendingDownshiftModel = null;
+				downshiftCompactionPending = false;
+			}
+			return true;
+		}
+
+		function getAutoCompactState(): {
+			enabled: boolean;
+			source: string;
+			nativeEnabled?: boolean;
+		} {
+			syncNativeAutoCompactSetting();
+			if (runtimeAutoCompactOverride !== null) {
+				return {
+					enabled: runtimeAutoCompactOverride,
+					source: "session override",
+					...(lastObservedNativeAutoCompact !== undefined
+						? { nativeEnabled: lastObservedNativeAutoCompact }
+						: {}),
+				};
+			}
+			if (typeof lastObservedNativeAutoCompact === "boolean") {
+				return {
+					enabled: lastObservedNativeAutoCompact,
+					source: "Pi /settings",
+					nativeEnabled: lastObservedNativeAutoCompact,
+				};
+			}
+			return { enabled: true, source: "default" };
+		}
+
+		function stopSettingsWatcher(): void {
+			if (settingsWatchDebounceTimer !== null) {
+				clearTimeout(settingsWatchDebounceTimer);
+				settingsWatchDebounceTimer = null;
+			}
+			if (settingsWatcher !== null) {
+				try {
+					settingsWatcher.close();
+				} catch {
+					// Ignore close errors during teardown.
+				}
+				settingsWatcher = null;
+			}
+		}
+
+		// Workaround: Pi does not currently emit a settings_change event to extensions
+		// when the user toggles Auto-compact in /settings. Watch the agent settings
+		// directory via OS fs events (zero polling) so the status bar reflects changes
+		// immediately. Migrate to a native Pi event if/when Pi exposes one.
+		function startSettingsWatcher(ctx: any): void {
+			stopSettingsWatcher();
+			if (!ctx?.hasUI || typeof pi?.getSettings !== "function") {
+				return;
+			}
+			try {
+				const agentDir = resolveAgentDir();
+				const watcher = watchFs(agentDir, (_eventType, filename) => {
+					if (filename != null && String(filename) !== "settings.json") {
+						return;
+					}
+					if (settingsWatchDebounceTimer !== null) {
+						clearTimeout(settingsWatchDebounceTimer);
+					}
+					settingsWatchDebounceTimer = setTimeout(() => {
+						settingsWatchDebounceTimer = null;
+						if (syncNativeAutoCompactSetting() && lastSettingsSyncCtx) {
+							refreshStatus(lastSettingsSyncCtx);
+						}
+					}, 50);
+					settingsWatchDebounceTimer.unref?.();
+				});
+				watcher.on("error", () => {
+					stopSettingsWatcher();
+				});
+				watcher.unref?.();
+				settingsWatcher = watcher;
+			} catch {
+				// Directory missing or unwatchable: degrade silently to on-demand reads.
+			}
+		}
 
 		function emitCustomFooterEvent(eventName: string, payload?: unknown): void {
 			if (typeof pi?.events?.emit !== "function") {
@@ -178,7 +308,38 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 				color: lastFooterColor,
 				source: CUSTOM_FOOTER_SOURCE,
 			});
+			customFooterRegistered = true;
 			lastPushedFooterColor = lastFooterColor;
+		}
+
+		function unregisterFromCustomFooter(): void {
+			if (!customFooterRegistered) {
+				return;
+			}
+			emitCustomFooterEvent(CUSTOM_FOOTER_EVENTS.unregister, {
+				id: CUSTOM_FOOTER_ITEM_ID,
+			});
+			customFooterRegistered = false;
+			lastPushedFooterColor = null;
+		}
+
+		function syncCustomFooterRegistration(shouldShow: boolean, footerColor: StatusBarColor): void {
+			if (!customFooterDetected) {
+				return;
+			}
+			if (shouldShow) {
+				if (!customFooterRegistered) {
+					registerWithCustomFooter();
+				} else if (lastPushedFooterColor !== footerColor) {
+					emitCustomFooterEvent(CUSTOM_FOOTER_EVENTS.update, {
+						id: CUSTOM_FOOTER_ITEM_ID,
+						color: footerColor,
+					});
+					lastPushedFooterColor = footerColor;
+				}
+			} else {
+				unregisterFromCustomFooter();
+			}
 		}
 
 		function ensureCustomFooterBridge(): void {
@@ -188,7 +349,10 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 			try {
 				const maybeUnsub = pi.events.on(CUSTOM_FOOTER_EVENTS.ready, () => {
 					customFooterDetected = true;
-					registerWithCustomFooter();
+					const effective = getEffectiveConfig(lastSettingsSyncCtx?.model);
+					if (effective.enabled && effective.showStatus) {
+						registerWithCustomFooter();
+					}
 				});
 				customFooterReadyUnsub =
 					typeof maybeUnsub === "function" ? (maybeUnsub as () => void) : () => {};
@@ -209,6 +373,17 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 				};
 			}
 			return resolved;
+		}
+
+		function getEffectiveAutoTriggerConfig(
+			model?: ModelLike | ModelSnapshot | null,
+		): ResolvedModelCompactConfig {
+			const resolved = getEffectiveConfig(model);
+			const autoState = getAutoCompactState();
+			return {
+				...resolved,
+				enabled: resolved.enabled && autoState.enabled,
+			};
 		}
 
 		function notify(ctx: any, message: string, level: "info" | "warning" | "error" = "info"): void {
@@ -232,8 +407,12 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 			overrideActiveTokens?: number,
 			options?: { usageUnknown?: boolean },
 		): ContextWindowStatus | undefined {
+			if (ctx) {
+				lastSettingsSyncCtx = ctx;
+			}
 			const currentModel = ctx?.model as ModelLike | undefined;
 			const resolved = getEffectiveConfig(currentModel);
+			const autoState = getAutoCompactState();
 			let cachedContextUsage:
 				| { tokens?: number | null; contextWindow?: number; percent?: number | null }
 				| undefined;
@@ -291,6 +470,7 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 
 			const statusText = formatStatusBarText({
 				enabled: resolved.enabled,
+				autoCompactEnabled: autoState.enabled,
 				status: lastStatus,
 				usageUnknown,
 				contextWindow,
@@ -301,6 +481,7 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 
 			const footerColor = resolveStatusBarColor({
 				enabled: resolved.enabled,
+				autoCompactEnabled: autoState.enabled,
 				status: lastStatus,
 				usageUnknown,
 			});
@@ -310,13 +491,7 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 				ctx.ui.setStatus(STATUS_KEY, statusText);
 			}
 
-			if (customFooterDetected && lastPushedFooterColor !== footerColor) {
-				emitCustomFooterEvent(CUSTOM_FOOTER_EVENTS.update, {
-					id: CUSTOM_FOOTER_ITEM_ID,
-					color: footerColor,
-				});
-				lastPushedFooterColor = footerColor;
-			}
+			syncCustomFooterRegistration(resolved.enabled && resolved.showStatus, footerColor);
 
 			return lastStatus;
 		}
@@ -594,13 +769,18 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 
 		pi.on("session_start", (_event: any, ctx: any) => {
 			sessionEpoch++;
+			lastSettingsSyncCtx = ctx;
 			const loaded = loadCodexCompactConfig({
 				cwd: ctx?.cwd,
+				agentDir: deps?.agentDir,
 				override: deps?.configOverride,
 			});
 			rawConfig = loaded.config;
 			configWarnings = loaded.warnings;
 			configSources = loaded.sources;
+
+			nativeAutoCompactInitialized = false;
+			syncNativeAutoCompactSetting();
 
 			asyncCompactor.cancel("session_start");
 			pendingDownshiftModel = null;
@@ -620,11 +800,10 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 
 			ensureCustomFooterBridge();
 			refreshStatus(ctx);
-			if (customFooterDetected) {
-				registerWithCustomFooter();
-			} else {
+			if (!customFooterDetected) {
 				emitCustomFooterEvent(CUSTOM_FOOTER_EVENTS.discover);
 			}
+			startSettingsWatcher(ctx);
 		});
 
 		pi.on("session_tree", (_event: any, ctx: any) => {
@@ -648,7 +827,7 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 				const branchEntries = getBranchEntries(ctx);
 				const projection = buildSimpleProjection(branchEntries);
 				const activeTokens = estimateActiveContextTokens(projection, branchEntries);
-				const resolved = getEffectiveConfig(nextModel);
+				const resolved = getEffectiveAutoTriggerConfig(nextModel);
 
 				const decision = evaluateCompactionTrigger({
 					phase: "pre_turn",
@@ -707,7 +886,7 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 				return;
 			}
 
-			const resolved = getEffectiveConfig(currentModel);
+			const resolved = getEffectiveAutoTriggerConfig(currentModel);
 			if (pendingDownshiftModel && resolved.enabled) {
 				const branchEntries = getBranchEntries(ctx);
 				const projection = buildSimpleProjection(branchEntries);
@@ -745,10 +924,17 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 		});
 
 		pi.on("session_before_compact", async (event: any, ctx: any) => {
+			lastSettingsSyncCtx = ctx;
 			const currentModel = ctx?.model as ModelLike | undefined;
 			const resolved = getEffectiveConfig(currentModel);
 			if (!resolved.enabled || !currentModel) {
 				return undefined;
+			}
+
+			const autoState = getAutoCompactState();
+			if (!autoState.enabled && event?.reason === "threshold") {
+				asyncCompactor.cancel("auto_compact_disabled");
+				return { cancel: true };
 			}
 
 			const branchEntries = (event?.branchEntries ?? getBranchEntries(ctx)) as SessionEntryLike[];
@@ -883,6 +1069,12 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 				windowState = recordServerUsageBaseline(windowState, event.message.usage);
 			}
 
+			const autoState = getAutoCompactState();
+			if (!autoState.enabled) {
+				refreshStatus(ctx);
+				return undefined;
+			}
+
 			const branchEntries = getBranchEntries(ctx);
 			const projection = buildSimpleProjection(branchEntries);
 			const activeTokens = estimateActiveContextTokens(projection, branchEntries);
@@ -981,7 +1173,7 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 		pi.on("agent_before_settle", async (event: any, ctx: any) => {
 			const startEpoch = sessionEpoch;
 			let currentModel = ctx?.model as ModelLike | undefined;
-			let resolved = getEffectiveConfig(currentModel);
+			let resolved = getEffectiveAutoTriggerConfig(currentModel);
 
 			if (
 				!resolved.enabled ||
@@ -1084,7 +1276,7 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 						return undefined;
 					}
 					currentModel = latestModel;
-					resolved = getEffectiveConfig(currentModel);
+					resolved = getEffectiveAutoTriggerConfig(currentModel);
 					if (!resolved.enabled) {
 						refreshStatus(ctx);
 						return undefined;
@@ -1172,14 +1364,11 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 
 		pi.on("session_shutdown", () => {
 			sessionEpoch++;
+			stopSettingsWatcher();
+			lastSettingsSyncCtx = null;
 			asyncCompactor.cancel("shutdown");
-			if (customFooterDetected) {
-				emitCustomFooterEvent(CUSTOM_FOOTER_EVENTS.unregister, {
-					id: CUSTOM_FOOTER_ITEM_ID,
-				});
-			}
+			unregisterFromCustomFooter();
 			customFooterDetected = false;
-			lastPushedFooterColor = null;
 			if (customFooterReadyUnsub) {
 				customFooterReadyUnsub();
 				customFooterReadyUnsub = null;
@@ -1192,18 +1381,75 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 
 		if (typeof pi?.registerCommand === "function") {
 			pi.registerCommand("codex-compact", {
-				description: "Inspect and control Codex-inspired automatic context compaction",
+				description:
+					"Toggle Codex Compact extension (subcommands: auto, status, reset-window, help)",
+				getArgumentCompletions: (prefix: string) =>
+					getCodexCompactArgumentCompletions(prefix),
 				handler: async (args: string, ctx: any) => {
 					const { subcommand, rest } = parseCodexCompactCommandArgs(args ?? "");
 					const currentModel = ctx?.model as ModelLike | undefined;
 					const resolved = getEffectiveConfig(currentModel);
+					const autoState = getAutoCompactState();
 
 					switch (subcommand) {
+						case "toggle": {
+							const nextEnabled = !resolved.enabled;
+							runtimeEnabledOverride = nextEnabled;
+							if (!nextEnabled) {
+								asyncCompactor.cancel("disabled");
+								pendingDownshiftModel = null;
+								downshiftCompactionPending = false;
+							}
+							refreshStatus(ctx);
+							notify(
+								ctx,
+								nextEnabled
+									? "Codex Compact extension enabled."
+									: "Codex Compact extension disabled (using Pi built-in compaction).",
+								"info",
+							);
+							break;
+						}
+						case "auto": {
+							const arg = rest.trim().toLowerCase();
+							let nextAuto: boolean;
+							if (arg === "") {
+								nextAuto = !autoState.enabled;
+							} else if (arg === "on") {
+								nextAuto = true;
+							} else if (arg === "off") {
+								nextAuto = false;
+							} else {
+								notify(ctx, "Usage: /codex-compact auto [on|off]", "warning");
+								break;
+							}
+
+							runtimeAutoCompactOverride = nextAuto;
+							if (!nextAuto) {
+								asyncCompactor.cancel("auto_compact_disabled");
+								pendingDownshiftModel = null;
+								downshiftCompactionPending = false;
+							}
+							refreshStatus(ctx);
+							notify(
+								ctx,
+								`Codex Compact auto-compaction ${nextAuto ? "enabled" : "disabled"} for this session${
+									!resolved.enabled ? " (extension is currently disabled)" : ""
+								}.`,
+								"info",
+							);
+							break;
+						}
 						case "status": {
 							const status = refreshStatus(ctx);
+							const latestAutoState = getAutoCompactState();
 							const report = formatDetailedStatusReport({
 								config: resolved,
 								rawConfig,
+								autoCompactEnabled: latestAutoState.enabled,
+								autoCompactSource: latestAutoState.source,
+								nativeAutoCompactEnabled: latestAutoState.nativeEnabled,
+								configSources,
 								status,
 								windowState,
 								asyncState: asyncCompactor.getVisualState(),
@@ -1214,68 +1460,6 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 								warnings: configWarnings,
 							});
 							notify(ctx, report, "info");
-							break;
-						}
-						case "config": {
-							const status = refreshStatus(ctx);
-							const report = formatDetailedStatusReport({
-								config: resolved,
-								rawConfig,
-								status,
-								windowState,
-								asyncState: asyncCompactor.getVisualState(),
-								modelKey: currentModel ? formatModelKey(currentModel) : undefined,
-								pendingDownshiftFrom: pendingDownshiftModel
-									? formatModelKey(pendingDownshiftModel)
-									: null,
-								warnings: configWarnings,
-							});
-							const sourcesLine = `Config sources: ${
-								configSources.length > 0 ? configSources.join(", ") : "defaults"
-							}`;
-							notify(ctx, `${report}\n${sourcesLine}`, "info");
-							break;
-						}
-						case "now": {
-							if (typeof ctx?.compact === "function") {
-								ctx.compact(rest ? { customInstructions: rest } : undefined);
-								notify(
-									ctx,
-									rest
-										? "Compaction requested with custom instructions."
-										: "Compaction requested.",
-									"info",
-								);
-							} else {
-								notify(ctx, "Compaction is not available in this context.", "warning");
-							}
-							break;
-						}
-						case "toggle": {
-							const nextEnabled = !resolved.enabled;
-							runtimeEnabledOverride = nextEnabled;
-							if (!nextEnabled) {
-								asyncCompactor.cancel("disabled");
-							}
-							refreshStatus(ctx);
-							notify(
-								ctx,
-								`Codex Compact ${nextEnabled ? "enabled" : "disabled"}.`,
-								"info",
-							);
-							break;
-						}
-						case "on": {
-							runtimeEnabledOverride = true;
-							refreshStatus(ctx);
-							notify(ctx, "Codex Compact enabled.", "info");
-							break;
-						}
-						case "off": {
-							runtimeEnabledOverride = false;
-							asyncCompactor.cancel("disabled");
-							refreshStatus(ctx);
-							notify(ctx, "Codex Compact disabled.", "info");
 							break;
 						}
 						case "reset-window": {

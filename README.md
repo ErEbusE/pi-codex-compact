@@ -123,39 +123,42 @@ pi install .
 
 ## 状态栏显示与 `pi-custom-footer` 适配
 
-启用 `showStatus`（默认 `true`）时，插件统一使用紧凑格式展示上下文占比、窗口长度、自动压缩状态与压缩轮次：
+插件清晰区分**插件总开关**与**自动压缩开关**，状态栏样式遵从 Pi 原生风格并附带压缩轮次：
 
-- 正常：`7.6%/1.0M (auto 0)`
-- 刚压缩后（下一次 LLM 响应前，对齐 Pi 原生行为）：`?/1.0M (auto 1)`
-- 关闭自动压缩：`7.6%/1.0M (off 0)`
-- 瞬态标记（括号内）：后台异步压缩中 `⟳`、后台摘要就绪 `✓`、达到压缩阈值 `!`（如 `77.2%/1.0M (auto 1 ⟳)`、`91.2%/200k (auto 1 !)`）
+- 插件开启 + 自动压缩开启：`7.6%/1.0M (auto 0)`（压缩后下一次 LLM 响应前为 `?/1.0M (auto 1)`；括号内附瞬态标记：异步中 `⟳`、就绪 `✓`、达阈值 `!`）
+- 插件开启 + 自动压缩关闭：`7.6%/1.0M (0)`（镜像 Pi 原生关闭自动压缩时去掉 `auto` 的显示，保留压缩轮次；手动 `/compact` 仍由本插件执行）
+- 插件关闭：直接交回 Pi 原生上下文显示（`pi-custom-footer` 自动反注册恢复原生 `context`，原生状态栏清空）
+
+**与 Pi 原生 `/settings`（`Auto-compact`）联动**：
+- 默认自动跟随 Pi 原生 `settings.compaction.enabled`；交互模式下通过事件驱动 `fs.watch` 监听全局 `settings.json` 变更（零轮询），在 `/settings` 中切换 `Auto-compact` 时状态栏与行为实时同步；
+- 使用 `/codex-compact auto [on|off]` 可仅对当前会话临时覆盖，不修改 Pi 全局 `settings.json`。
 
 **零依赖适配 `pi-custom-footer`**：
-- 当同时安装了 `pi-custom-footer` 时，插件会自动通过 `pi.events`（`custom-footer:discover` / `ready` / `register` / `update` / `unregister`）以 `replaces: "context"`（不硬编码 `slot`）原位替换原生上下文统计项，默认位于统计行并自动跟随 `builtIn.context` 的跨槽移动与排序覆盖，同时按本插件生效阈值动态着色（达自动/硬顶阈值 `error`、达异步/回合末阈值 `warning`，关闭自动压缩时回退原生 `>70%`/`>90%` 告警色）；
+- 当同时安装了 `pi-custom-footer` 时，插件会自动通过 `pi.events`（`custom-footer:discover` / `ready` / `register` / `update` / `unregister`）以 `replaces: "context"`（不硬编码 `slot`）原位替换原生上下文统计项，默认位于统计行并自动跟随 `builtIn.context` 的跨槽移动与排序覆盖，同时按本插件生效阈值动态着色（达自动/硬顶阈值 `error`、达异步/回合末阈值 `warning`，关闭自动压缩时回退原生 `>70%`/`>90%` 告警色）；关闭插件时自动反注册恢复原生显示；
 - 未安装 `pi-custom-footer` 时，自动回退到 Pi 原生 `ctx.ui.setStatus("codex-compact", ...)` 底部状态栏，保持完全一致的显示样式。
 
 ## Slash 命令
 
 ```text
-/codex-compact [status|now|toggle|on|off|config|reset-window|help]
+/codex-compact [auto [on|off] | status | reset-window | help]
 ```
 
-| 子命令 | 作用 |
+| 命令 | 作用 |
 | --- | --- |
-| `status` | 显示当前窗口、token 使用量、触发阈值、异步状态与配置 warning |
-| `now [instructions]` | 立即执行一次压缩，可追加自定义总结指令 |
-| `toggle` | 切换自动压缩开关 |
-| `on` / `off` | 启用 / 禁用自动压缩 |
-| `config` | 显示当前生效配置与来源信息 |
-| `reset-window` | 重置当前窗口基线 |
-| `help` | 显示帮助 |
+| `/codex-compact` | 切换**插件总开关**（关闭后完全退回 Pi 原生压缩与原生状态栏显示） |
+| `/codex-compact auto [on\|off]` | 切换或显式设定**当前会话自动压缩开关**（默认跟随 Pi `/settings`，不改全局文件） |
+| `/codex-compact status` | 显示插件开关、自动压缩状态、当前窗口、生效配置、配置来源与 warning |
+| `/codex-compact reset-window` | 重置当前窗口基线 |
+| `/codex-compact help` | 显示帮助 |
+
+手动压缩直接使用 Pi 原生 `/compact [instructions]`（插件启用期间自动由本插件接管）。
 
 示例：
 
 ```text
+/codex-compact
+/codex-compact auto off
 /codex-compact status
-/codex-compact now focus on API changes and failing tests
-/codex-compact off
 ```
 
 ## 测试

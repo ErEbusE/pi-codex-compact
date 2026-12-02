@@ -19,6 +19,7 @@ import {
 	formatCompactTokens,
 	formatDetailedStatusReport,
 	formatStatusBarText,
+	getCodexCompactArgumentCompletions,
 	parseCodexCompactCommandArgs,
 	resolveStatusBarColor,
 } from "../src/ui-status.ts";
@@ -549,13 +550,14 @@ test("formatCompactTokens matches Pi / pi-custom-footer compact notation", () =>
 	assert.equal(formatCompactTokens(12_000_000), "12M");
 });
 
-test("formatStatusBarText covers auto, off, async, and due states in unified style", () => {
+test("formatStatusBarText mirrors Pi native auto/manual display and hides when extension disabled", () => {
 	const config = makeResolvedConfig();
 	const windowState = makeWindowState({ windowNumber: 0 });
 
 	assert.equal(
 		formatStatusBarText({
 			enabled: true,
+			autoCompactEnabled: true,
 			status: makeStatus({ usagePercent: 7.6 }),
 			contextWindow: 1_000_000,
 			windowState,
@@ -564,16 +566,31 @@ test("formatStatusBarText covers auto, off, async, and due states in unified sty
 		}),
 		"7.6%/1.0M (auto 0)",
 	);
+	// Extension enabled + auto-compact off: mirrors Pi native omitting `auto`, keeping round count
 	assert.equal(
 		formatStatusBarText({
-			enabled: false,
+			enabled: true,
+			autoCompactEnabled: false,
 			status: makeStatus({ usagePercent: 7.6, tokenLimitReached: true }),
 			contextWindow: 1_000_000,
 			windowState,
 			asyncState: "running",
 			config,
 		}),
-		"7.6%/1.0M (off 0)",
+		"7.6%/1.0M (0)",
+	);
+	// Extension disabled: returns undefined so Pi native context display takes over
+	assert.equal(
+		formatStatusBarText({
+			enabled: false,
+			autoCompactEnabled: true,
+			status: makeStatus({ usagePercent: 7.6, tokenLimitReached: true }),
+			contextWindow: 1_000_000,
+			windowState,
+			asyncState: "running",
+			config,
+		}),
+		undefined,
 	);
 	assert.equal(
 		formatStatusBarText({
@@ -668,6 +685,19 @@ test("formatStatusBarText hides output when showStatus is false and handles miss
 	);
 	assert.equal(
 		formatStatusBarText({
+			enabled: true,
+			autoCompactEnabled: false,
+			status: makeStatus({ usagePercent: 92 }),
+			usageUnknown: true,
+			contextWindow: 1_000_000,
+			windowState: makeWindowState({ windowNumber: 1 }),
+			asyncState: "idle",
+			config: makeResolvedConfig(),
+		}),
+		"?/1.0M (1)",
+	);
+	assert.equal(
+		formatStatusBarText({
 			enabled: false,
 			status: makeStatus({ usagePercent: 92 }),
 			usageUnknown: true,
@@ -676,7 +706,7 @@ test("formatStatusBarText hides output when showStatus is false and handles miss
 			asyncState: "idle",
 			config: makeResolvedConfig(),
 		}),
-		"?/1.0M (off 1)",
+		undefined,
 	);
 });
 
@@ -740,17 +770,19 @@ test("resolveStatusBarColor tracks plugin effective thresholds and native fallba
 		}),
 		"error",
 	);
-	// Disabled falls back to native Pi >70% warning / >90% error bands
+	// Auto-compact off (or extension off) falls back to native Pi >70% warning / >90% error bands
 	assert.equal(
 		resolveStatusBarColor({
-			enabled: false,
+			enabled: true,
+			autoCompactEnabled: false,
 			status: makeStatus({ usagePercent: 60, tokenLimitReached: true }),
 		}),
 		"dim",
 	);
 	assert.equal(
 		resolveStatusBarColor({
-			enabled: false,
+			enabled: true,
+			autoCompactEnabled: false,
 			status: makeStatus({ usagePercent: 75 }),
 		}),
 		"warning",
@@ -764,11 +796,15 @@ test("resolveStatusBarColor tracks plugin effective thresholds and native fallba
 	);
 });
 
-test("formatDetailedStatusReport includes operational context and warnings", () => {
+test("formatDetailedStatusReport includes extension/auto-compact state, config sources, and warnings", () => {
 	const { config: rawConfig } = validateConfig({ autoCompactPercent: 88 });
 	const report = formatDetailedStatusReport({
 		config: makeResolvedConfig({ showStatus: true }),
 		rawConfig,
+		autoCompactEnabled: false,
+		autoCompactSource: "session override",
+		nativeAutoCompactEnabled: true,
+		configSources: ["~/.pi/agent/codex-compact.json", "env"],
 		status: makeStatus({
 			activeContextTokens: 62_000,
 			usagePercent: 62,
@@ -782,7 +818,8 @@ test("formatDetailedStatusReport includes operational context and warnings", () 
 	});
 
 	for (const expected of [
-		"Enabled: yes",
+		"Extension: enabled",
+		"Auto-compact: off (session override · Pi /settings: on)",
 		"Model: provider/model-a",
 		"Window: #3",
 		"Context: 62000 active tokens (62% of window)",
@@ -792,6 +829,7 @@ test("formatDetailedStatusReport includes operational context and warnings", () 
 		"Async: running · threshold 75000 tokens (75%)",
 		"Retention: keep recent 12000 tokens · user goals 4000 tokens",
 		"Pending downshift: big/model",
+		"Config sources: ~/.pi/agent/codex-compact.json, env",
 		"Config warnings:",
 		"bad field value",
 	]) {
@@ -799,71 +837,81 @@ test("formatDetailedStatusReport includes operational context and warnings", () 
 	}
 });
 
-test("formatDetailedStatusReport reports none when there are no warnings", () => {
+test("formatDetailedStatusReport reports defaults and none when optional details are absent", () => {
 	const { config: rawConfig } = validateConfig(undefined);
 	const report = formatDetailedStatusReport({
-		config: makeResolvedConfig(),
+		config: makeResolvedConfig({ enabled: false }),
 		rawConfig,
+		autoCompactEnabled: true,
+		autoCompactSource: "Pi /settings",
+		nativeAutoCompactEnabled: true,
 		windowState: makeWindowState(),
 		asyncState: "idle",
 		warnings: [],
 	});
 
+	assert.ok(report.includes("Extension: disabled (fallback to Pi built-in)"));
+	assert.ok(report.includes("Auto-compact: on (Pi /settings)"));
+	assert.ok(report.includes("Config sources: defaults"));
 	assert.ok(report.includes("Config warnings: none"));
 	assert.ok(report.includes("Pending downshift: none"));
 	assert.ok(report.includes("Model: unknown"));
 });
 
-test("parseCodexCompactCommandArgs recognizes all subcommands and preserves rest text", () => {
-	assert.deepEqual(parseCodexCompactCommandArgs(""), { subcommand: "status", rest: "" });
-	assert.deepEqual(parseCodexCompactCommandArgs("   "), { subcommand: "status", rest: "" });
+test("parseCodexCompactCommandArgs maps empty args to toggle and recognizes streamlined subcommands", () => {
+	assert.deepEqual(parseCodexCompactCommandArgs(""), { subcommand: "toggle", rest: "" });
+	assert.deepEqual(parseCodexCompactCommandArgs("   "), { subcommand: "toggle", rest: "" });
+	assert.deepEqual(parseCodexCompactCommandArgs("/codex-compact"), { subcommand: "toggle", rest: "" });
+	assert.deepEqual(parseCodexCompactCommandArgs("auto"), { subcommand: "auto", rest: "" });
+	assert.deepEqual(parseCodexCompactCommandArgs("auto off"), { subcommand: "auto", rest: "off" });
+	assert.deepEqual(parseCodexCompactCommandArgs("AUTO  on "), { subcommand: "auto", rest: "on" });
 	assert.deepEqual(parseCodexCompactCommandArgs("status"), { subcommand: "status", rest: "" });
-	assert.deepEqual(parseCodexCompactCommandArgs("now"), { subcommand: "now", rest: "" });
-	assert.deepEqual(parseCodexCompactCommandArgs("now  focus on API changes "), {
-		subcommand: "now",
-		rest: "focus on API changes",
-	});
-	assert.deepEqual(parseCodexCompactCommandArgs("toggle"), { subcommand: "toggle", rest: "" });
-	assert.deepEqual(parseCodexCompactCommandArgs("on"), { subcommand: "on", rest: "" });
-	assert.deepEqual(parseCodexCompactCommandArgs("off"), { subcommand: "off", rest: "" });
-	assert.deepEqual(parseCodexCompactCommandArgs("config"), { subcommand: "config", rest: "" });
 	assert.deepEqual(parseCodexCompactCommandArgs("reset-window"), {
 		subcommand: "reset-window",
 		rest: "",
 	});
 	assert.deepEqual(parseCodexCompactCommandArgs("help"), { subcommand: "help", rest: "" });
-	assert.deepEqual(parseCodexCompactCommandArgs("NOW"), { subcommand: "now", rest: "" });
-	assert.deepEqual(parseCodexCompactCommandArgs("/codex-compact now custom instructions"), {
-		subcommand: "now",
-		rest: "custom instructions",
-	});
 	assert.deepEqual(parseCodexCompactCommandArgs("/codex-compact reset-window"), {
 		subcommand: "reset-window",
 		rest: "",
 	});
-	assert.deepEqual(parseCodexCompactCommandArgs("bogus extra text"), {
-		subcommand: "help",
-		rest: "extra text",
-	});
+	// Removed redundant subcommands fall back to help
+	for (const removed of ["now", "config", "toggle", "on", "off", "bogus"]) {
+		assert.equal(parseCodexCompactCommandArgs(removed).subcommand, "help");
+	}
 	assert.deepEqual(parseCodexCompactCommandArgs("/codex-compact bogus extra"), {
 		subcommand: "help",
 		rest: "extra",
 	});
 });
 
-test("formatCommandHelp lists usage and every subcommand", () => {
+test("getCodexCompactArgumentCompletions suggests subcommands and auto on/off", () => {
+	const all = getCodexCompactArgumentCompletions("");
+	assert.deepEqual(
+		all?.map((i) => i.value),
+		["auto", "status", "reset-window", "help"],
+	);
+	assert.deepEqual(
+		getCodexCompactArgumentCompletions("st")?.map((i) => i.value),
+		["status"],
+	);
+	assert.deepEqual(
+		getCodexCompactArgumentCompletions("auto ")?.map((i) => i.value),
+		["auto on", "auto off"],
+	);
+	assert.deepEqual(
+		getCodexCompactArgumentCompletions("auto of")?.map((i) => i.value),
+		["auto off"],
+	);
+	assert.equal(getCodexCompactArgumentCompletions("status "), null);
+	assert.equal(getCodexCompactArgumentCompletions("zzz"), null);
+});
+
+test("formatCommandHelp lists usage and streamlined subcommands", () => {
 	const help = formatCommandHelp();
 	assert.ok(help.includes("/codex-compact"));
-	for (const subcommand of [
-		"status",
-		"now",
-		"toggle",
-		"on",
-		"off",
-		"config",
-		"reset-window",
-		"help",
-	]) {
+	assert.ok(help.includes("/compact"));
+	for (const subcommand of ["auto [on|off]", "status", "reset-window", "help"]) {
 		assert.ok(help.includes(subcommand), `expected help to mention ${subcommand}`);
 	}
 });

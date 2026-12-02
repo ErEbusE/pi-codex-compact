@@ -1,5 +1,10 @@
 # pi-codex-compact
 
+<p align="center">
+  <a href="./LICENSE"><img alt="License: MIT" src="https://img.shields.io/github/license/ErEbusE/pi-codex-compact?label=license&color=blue"></a>
+  <img alt="Node >= 22.0.0" src="https://img.shields.io/badge/node-%3E%3D22.0.0-brightgreen">
+</p>
+
 一个 **provider-agnostic** 的 Pi 自动上下文压缩扩展（Pi Extension Package），借鉴 OpenAI Codex CLI 的本地压缩调度策略，但**完全不依赖 OpenAI 的 hosted compaction service**。
 
 它把 Codex 的执行引擎思路（cache-friendly 同前缀总结、上下文溢出重试、异步预压缩）与 Pi 原生的 `CompactionEntry` 机制结合起来：禁用扩展后，`pi --resume` 仍然可以 100% 原生恢复会话。

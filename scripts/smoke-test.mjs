@@ -2,10 +2,14 @@
 /**
  * End-to-end smoke test in a real Pi CLI process:
  *   1. Verifies ./src/index.ts loads cleanly with zero extension/runtime errors.
- *   2. Verifies real post-turn auto-compaction executes inside Pi 1.6.0, calls
+ *   2. Verifies real post-turn auto-compaction executes inside Pi, calls
  *      ctx.modelRegistry.streamSimple() with same-prefix prompt, and atomically
  *      persists both a CompactionEntry (source: "pi-codex-compact") and a
  *      codex-compact-window custom entry into the session JSONL file.
+ *
+ * Model selection (optional; defaults to the current Pi CLI default model):
+ *   CLI: --provider <name> --model <id-or-pattern> --thinking <level> --timeout <sec>
+ *   Env: PI_SMOKE_PROVIDER, PI_SMOKE_MODEL, PI_SMOKE_THINKING, PI_SMOKE_TIMEOUT_SEC
  */
 
 import { spawn } from "node:child_process";
@@ -15,7 +19,58 @@ import { join, resolve } from "node:path";
 
 const extPath = resolve("src/index.ts");
 
-function runPi(args, extraEnv = {}) {
+function parseArgs(argv) {
+	const args = {
+		provider: process.env.PI_SMOKE_PROVIDER ?? "",
+		model: process.env.PI_SMOKE_MODEL ?? "",
+		thinking: process.env.PI_SMOKE_THINKING ?? "",
+		timeoutSec: Number(process.env.PI_SMOKE_TIMEOUT_SEC ?? "90") || 90,
+	};
+	for (let i = 0; i < argv.length; i++) {
+		const key = argv[i];
+		const val = argv[i + 1];
+		switch (key) {
+			case "--provider":
+				args.provider = val ?? "";
+				i++;
+				break;
+			case "--model":
+				args.model = val ?? "";
+				i++;
+				break;
+			case "--thinking":
+				args.thinking = val ?? "";
+				i++;
+				break;
+			case "--timeout":
+				args.timeoutSec = Number(val ?? "90") || 90;
+				i++;
+				break;
+			default:
+				throw new Error(`Unknown argument: ${key}`);
+		}
+	}
+	if (args.provider && !args.model) {
+		throw new Error("--provider requires --model (or PI_SMOKE_MODEL).");
+	}
+	return args;
+}
+
+function buildModelArgs(options) {
+	const args = [];
+	if (options.provider) {
+		args.push("--provider", options.provider);
+	}
+	if (options.model) {
+		args.push("--model", options.model);
+	}
+	if (options.thinking) {
+		args.push("--thinking", options.thinking);
+	}
+	return args;
+}
+
+function runPi(args, extraEnv = {}, timeoutSec = 90) {
 	return new Promise((resolveRun) => {
 		const child = spawn("pi", args, {
 			cwd: process.cwd(),
@@ -29,7 +84,7 @@ function runPi(args, extraEnv = {}) {
 		const timer = setTimeout(() => {
 			child.kill("SIGTERM");
 			resolveRun({ code: 124, stdout, stderr: stderr + "\nTimed out" });
-		}, 90_000);
+		}, timeoutSec * 1000);
 		child.stdin.end();
 		child.on("close", (code) => {
 			clearTimeout(timer);
@@ -53,27 +108,32 @@ function assertCleanRun(label, res) {
 }
 
 async function main() {
+	const options = parseArgs(process.argv.slice(2));
+	const modelArgs = buildModelArgs(options);
+	const modelDesc = options.model
+		? `${options.provider ? `${options.provider}/` : ""}${options.model}${options.thinking ? `:${options.thinking}` : ""}`
+		: `<pi default>${options.thinking ? `:${options.thinking}` : ""}`;
+
 	// Check 1: Clean load & normal turn
-	console.log(`[smoke] 1/2 Testing clean load in real pi: ${extPath}`);
-	const loadRes = await runPi([
-		"-p",
-		"--no-session",
-		"--no-extensions",
-		"--no-skills",
-		"--no-prompt-templates",
-		"--no-mcp",
-		"--no-themes",
-		"--no-tools",
-		"-e",
-		extPath,
-		"--provider",
-		"magpie",
-		"--model",
-		"opencode-go/deepseek-v4.1-flash",
-		"--thinking",
-		"high",
-		"Reply with exactly: SMOKE_OK",
-	]);
+	console.log(`[smoke] 1/2 Testing clean load in real pi (${modelDesc}): ${extPath}`);
+	const loadRes = await runPi(
+		[
+			"-p",
+			"--no-session",
+			"--no-extensions",
+			"--no-skills",
+			"--no-prompt-templates",
+			"--no-mcp",
+			"--no-themes",
+			"--no-tools",
+			"-e",
+			extPath,
+			...modelArgs,
+			"Reply with exactly: SMOKE_OK",
+		],
+		{},
+		options.timeoutSec,
+	);
 	assertCleanRun("load", loadRes);
 	if (!loadRes.stdout.includes("SMOKE_OK")) {
 		console.error("[smoke] 1/2 FAILED: unexpected output", loadRes.stdout);
@@ -98,12 +158,7 @@ async function main() {
 				"--no-tools",
 				"-e",
 				extPath,
-				"--provider",
-				"magpie",
-				"--model",
-				"opencode-go/deepseek-v4.1-flash",
-				"--thinking",
-				"high",
+				...modelArgs,
 				"Remember this goal: build a fast Rust CSV parser with zero-copy slicing. Reply with ACK.",
 			],
 			{
@@ -113,6 +168,7 @@ async function main() {
 				PI_CODEX_COMPACT_KEEP_RECENT_TOKENS: "0",
 				PI_CODEX_COMPACT_USER_GOALS_TOKENS: "2000",
 			},
+			options.timeoutSec,
 		);
 		assertCleanRun("e2e-compact", compactRes);
 

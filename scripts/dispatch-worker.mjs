@@ -1,43 +1,29 @@
 #!/usr/bin/env node
 /**
- * Standardized Pi sub-worker dispatcher for pi-codex-compact.
+ * Model-agnostic Pi sub-worker dispatcher for pi-codex-compact.
  *
  * Usage:
- *   node scripts/dispatch-worker.mjs --worker <neon|hydrogen|hydrogen-agy|flash> [--thinking <medium|high>] --task-file <path> [--name <label>] [--timeout <sec>]
- *   node scripts/dispatch-worker.mjs --worker <neon|hydrogen|hydrogen-agy|flash> --prompt "<text>" [--name <label>]
+ *   node scripts/dispatch-worker.mjs [--provider <provider>] [--model <id-or-pattern>] [--thinking <level>] --task-file <path> [--name <label>] [--timeout <sec>] [--tools <list>]
+ *   node scripts/dispatch-worker.mjs [--model <id-or-pattern>] --prompt "<text>" [--name <label>]
+ *   node scripts/dispatch-worker.mjs --presets-file <path> --worker <presetName> --task-file <path> [--name <label>]
+ *
+ * Defaults & Environment Overrides:
+ *   - PI_WORKER_PROVIDER, PI_WORKER_MODEL, PI_WORKER_THINKING
+ *   - PI_WORKER_PRESETS_FILE (optional JSON map: { "<name>": { "provider"?: "...", "model": "...", "defaultThinking"?: "..." } })
+ *   - When neither --model nor --worker is provided, falls back to the current Pi CLI default model.
  */
 
 import { spawn } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 
-const WORKER_PRESETS = {
-	neon: {
-		provider: "magpie",
-		model: "google/models/gemini-4-neon",
-		defaultThinking: "high",
-	},
-	hydrogen: {
-		provider: "magpie",
-		model: "google/models/gemini-4-hydrogen",
-		defaultThinking: "high",
-	},
-	"hydrogen-agy": {
-		provider: "magpie",
-		model: "agy-cli/gemini-4-hydrogen",
-		defaultThinking: "high",
-	},
-	flash: {
-		provider: "magpie",
-		model: "opencode-go/deepseek-v4.1-flash",
-		defaultThinking: "high",
-	},
-};
-
 function parseArgs(argv) {
 	const args = {
 		worker: "",
-		thinking: "",
+		presetsFile: process.env.PI_WORKER_PRESETS_FILE ?? "",
+		provider: process.env.PI_WORKER_PROVIDER ?? "",
+		model: process.env.PI_WORKER_MODEL ?? "",
+		thinking: process.env.PI_WORKER_THINKING ?? "",
 		taskFile: "",
 		prompt: "",
 		name: "worker",
@@ -50,6 +36,18 @@ function parseArgs(argv) {
 		switch (key) {
 			case "--worker":
 				args.worker = val ?? "";
+				i++;
+				break;
+			case "--presets-file":
+				args.presetsFile = val ?? "";
+				i++;
+				break;
+			case "--provider":
+				args.provider = val ?? "";
+				i++;
+				break;
+			case "--model":
+				args.model = val ?? "";
 				i++;
 				break;
 			case "--thinking":
@@ -83,24 +81,66 @@ function parseArgs(argv) {
 	return args;
 }
 
+function loadPreset(presetsFile, workerName) {
+	if (!presetsFile) {
+		throw new Error(
+			`--worker "${workerName}" requires --presets-file <path> or PI_WORKER_PRESETS_FILE (or pass --model directly).`,
+		);
+	}
+	const raw = JSON.parse(readFileSync(resolve(presetsFile), "utf8"));
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+		throw new Error(`Invalid presets file "${presetsFile}": expected a JSON object.`);
+	}
+	const preset = raw[workerName];
+	if (!preset || typeof preset !== "object") {
+		const available = Object.keys(raw);
+		throw new Error(
+			`Unknown --worker "${workerName}" in "${presetsFile}".${available.length ? ` Available: ${available.join(", ")}` : ""}`,
+		);
+	}
+	return preset;
+}
+
+function sanitizeLabel(value) {
+	const cleaned = String(value || "default")
+		.replace(/[^a-zA-Z0-9._-]+/g, "-")
+		.replace(/^-+|-+$/g, "");
+	return cleaned.slice(0, 48) || "default";
+}
+
 async function main() {
 	const args = parseArgs(process.argv.slice(2));
-	const preset = WORKER_PRESETS[args.worker];
-	if (!preset) {
-		console.error(`Invalid --worker "${args.worker}". Expected one of: ${Object.keys(WORKER_PRESETS).join(", ")}`);
+	let provider = args.provider;
+	let model = args.model;
+	let thinking = args.thinking;
+
+	if (args.worker) {
+		const preset = loadPreset(args.presetsFile, args.worker);
+		provider = provider || preset.provider || "";
+		model = model || preset.model || "";
+		thinking = thinking || preset.defaultThinking || preset.thinking || "";
+	}
+
+	if (provider && !model) {
+		console.error("--provider requires --model (or a preset defining model).");
 		process.exit(2);
 	}
-	const thinking = args.thinking || preset.defaultThinking;
+
 	const promptText = args.taskFile ? readFileSync(resolve(args.taskFile), "utf8") : args.prompt;
 	if (!promptText.trim()) {
 		console.error("Either --task-file or --prompt must be provided and non-empty.");
 		process.exit(2);
 	}
 
+	const workerLabel = args.worker || model || "default";
+	const modelDesc = model
+		? `${provider ? `${provider}/` : ""}${model}${thinking ? `:${thinking}` : ""}`
+		: `<pi default>${thinking ? `:${thinking}` : ""}`;
+
 	const logDir = resolve(".worker-logs");
 	mkdirSync(logDir, { recursive: true });
 	const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-	const logPath = resolve(logDir, `${args.name}-${args.worker}-${stamp}.log`);
+	const logPath = resolve(logDir, `${sanitizeLabel(args.name)}-${sanitizeLabel(workerLabel)}-${stamp}.log`);
 
 	const piArgs = [
 		"-p",
@@ -110,18 +150,20 @@ async function main() {
 		"--no-prompt-templates",
 		"--no-mcp",
 		"--no-themes",
-		"--provider",
-		preset.provider,
-		"--model",
-		preset.model,
-		"--thinking",
-		thinking,
-		"--tools",
-		args.tools,
 	];
+	if (provider) {
+		piArgs.push("--provider", provider);
+	}
+	if (model) {
+		piArgs.push("--model", model);
+	}
+	if (thinking) {
+		piArgs.push("--thinking", thinking);
+	}
+	piArgs.push("--tools", args.tools);
 
 	const startedAt = Date.now();
-	console.log(`[dispatch] name=${args.name} worker=${args.worker} model=${preset.provider}/${preset.model}:${thinking}`);
+	console.log(`[dispatch] name=${args.name} worker=${workerLabel} model=${modelDesc}`);
 	console.log(`[dispatch] log=${logPath}`);
 
 	const child = spawn("pi", piArgs, {
@@ -132,12 +174,10 @@ async function main() {
 	let stdout = "";
 	let stderr = "";
 	child.stdout.on("data", (chunk) => {
-		const text = chunk.toString();
-		stdout += text;
+		stdout += chunk.toString();
 	});
 	child.stderr.on("data", (chunk) => {
-		const text = chunk.toString();
-		stderr += text;
+		stderr += chunk.toString();
 	});
 
 	const timer = setTimeout(() => {
@@ -161,7 +201,7 @@ async function main() {
 	const durationSec = ((Date.now() - startedAt) / 1000).toFixed(1);
 	const fullLog = [
 		`# Worker Run: ${args.name}`,
-		`worker: ${args.worker} (${preset.provider}/${preset.model}:${thinking})`,
+		`worker: ${workerLabel} (${modelDesc})`,
 		`exitCode: ${exitCode}`,
 		`durationSec: ${durationSec}`,
 		"",

@@ -14,4 +14,4 @@ Project codename: **ORION**
 ## Notes for agents
 
 - Preserve the codename verbatim as uppercase `ORION` in any new docs or metadata you add.
-- Respect quota pools when dispatching workers: at most 2 Google-pool workers (`neon`, `hydrogen`) and 2 non-Google-pool workers (`flash`, `hydrogen-agy`) in parallel (see `docs/HANDOFF.md`).
+- Do not hardcode provider-specific model IDs in scripts or docs; pick available models via `pi --list-models` and respect per-provider quota pool concurrency limits (at most 2 parallel workers per shared upstream pool; see `docs/HANDOFF.md`).

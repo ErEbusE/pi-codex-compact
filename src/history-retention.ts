@@ -1,13 +1,16 @@
 import { estimateActiveContextTokens, estimateMessagesTokens } from "./token-window.ts";
 import type {
 	AgentLikeMessage,
+	AssistantLikeMessage,
 	BranchSummaryLikeMessage,
 	CompactionSummaryLikeMessage,
+	CompactionTriggerPhase,
 	ContentPart,
 	CustomLikeMessage,
 	HybridRetentionPlan,
 	ProjectedEntryLike,
 	ResolvedModelCompactConfig,
+	RetainedAssistantResponse,
 	RetainedUserGoal,
 	SessionEntryLike,
 	TrackedFileOperations,
@@ -15,9 +18,20 @@ import type {
 
 export const RETAINED_USER_GOALS_OPEN = "<retained-user-goals>";
 export const RETAINED_USER_GOALS_CLOSE = "</retained-user-goals>";
+export const LAST_ASSISTANT_RESPONSE_OPEN = "<last-assistant-response>";
+export const LAST_ASSISTANT_RESPONSE_CLOSE = "</last-assistant-response>";
 
 const TRUNCATION_SUFFIX = "\n...[truncated]";
 const MIN_TRUNCATION_BUDGET_TOKENS = 32;
+
+const DEFAULT_LAST_ASSISTANT_MAX_TOKENS = 3_000;
+const OVERFLOW_LAST_ASSISTANT_MAX_TOKENS = 1_500;
+const DEFAULT_LAST_ASSISTANT_WINDOW_RATIO = 0.1;
+const OVERFLOW_LAST_ASSISTANT_WINDOW_RATIO = 0.05;
+const COMBINED_ANCHORS_WINDOW_RATIO = 0.2;
+const OVERFLOW_COMBINED_ANCHORS_WINDOW_RATIO = 0.1;
+const MIN_LAST_ASSISTANT_BUDGET_TOKENS = 64;
+export const GIANT_THINKING_DIVERT_THRESHOLD_TOKENS = 4_000;
 
 const MODIFIED_TOOL_NAMES = new Set([
 	"write",
@@ -70,11 +84,11 @@ export function isValidCutPointMessage(message: AgentLikeMessage): boolean {
 				return false;
 			}
 			return message.content.some((part) => {
+				if (part.type === "thinking") {
+					return false;
+				}
 				if (part.type === "text") {
 					return typeof part.text === "string" && part.text.trim().length > 0;
-				}
-				if (part.type === "thinking") {
-					return typeof part.thinking === "string" && part.thinking.trim().length > 0;
 				}
 				return true;
 			});
@@ -396,6 +410,7 @@ function extractUserText(content: string | readonly ContentPart[]): string {
 function isCompactionSummaryWrapper(text: string): boolean {
 	return (
 		text.startsWith(RETAINED_USER_GOALS_OPEN) ||
+		text.startsWith(LAST_ASSISTANT_RESPONSE_OPEN) ||
 		text.startsWith("<compaction-summary>") ||
 		text.startsWith("<summary>")
 	);
@@ -520,11 +535,180 @@ const NON_CONTEXT_METADATA_TYPES = new Set([
 	"usage",
 ]);
 
+function extractAssistantPlainText(content: readonly ContentPart[]): string {
+	const parts: string[] = [];
+	for (const part of content) {
+		if (isRecord(part) && part.type === "text" && typeof part.text === "string") {
+			const trimmed = part.text.trim();
+			if (trimmed.length > 0) {
+				parts.push(trimmed);
+			}
+		}
+	}
+	return parts.join("\n").trim();
+}
+
+function hasToolCallParts(content: readonly ContentPart[]): boolean {
+	return content.some((part) => isRecord(part) && part.type === "toolCall");
+}
+
+function estimateAssistantThinkingTokens(content: readonly ContentPart[]): number {
+	let chars = 0;
+	for (const part of content) {
+		if (isRecord(part) && part.type === "thinking" && typeof part.thinking === "string") {
+			chars += part.thinking.length;
+		}
+	}
+	return Math.ceil(chars / 4);
+}
+
+function isEligibleFinalAssistantMessage(
+	message: AgentLikeMessage,
+): message is AssistantLikeMessage {
+	if (message.role !== "assistant") {
+		return false;
+	}
+	if (
+		message.stopReason === "error" ||
+		message.stopReason === "aborted" ||
+		message.stopReason === "toolUse"
+	) {
+		return false;
+	}
+	if (!Array.isArray(message.content) || message.content.length === 0) {
+		return false;
+	}
+	if (hasToolCallParts(message.content)) {
+		return false;
+	}
+	return extractAssistantPlainText(message.content).length > 0;
+}
+
+function resolveLastAssistantFallbackBudgetTokens(args: {
+	keepRecentTokens: number;
+	triggerPhase?: CompactionTriggerPhase;
+	targetContextWindow?: number;
+}): number {
+	const { keepRecentTokens, triggerPhase, targetContextWindow } = args;
+	if (!Number.isFinite(keepRecentTokens) || keepRecentTokens <= 0) {
+		return 0;
+	}
+	if (triggerPhase === "mid_turn") {
+		return 0;
+	}
+
+	const isOverflow = triggerPhase === "overflow";
+	const baseCap = isOverflow
+		? OVERFLOW_LAST_ASSISTANT_MAX_TOKENS
+		: DEFAULT_LAST_ASSISTANT_MAX_TOKENS;
+
+	let budget = Math.min(baseCap, keepRecentTokens);
+	if (
+		typeof targetContextWindow === "number" &&
+		Number.isFinite(targetContextWindow) &&
+		targetContextWindow > 0
+	) {
+		const ratio = isOverflow
+			? OVERFLOW_LAST_ASSISTANT_WINDOW_RATIO
+			: DEFAULT_LAST_ASSISTANT_WINDOW_RATIO;
+		budget = Math.min(budget, Math.floor(targetContextWindow * ratio));
+	}
+
+	if (budget < MIN_LAST_ASSISTANT_BUDGET_TOKENS) {
+		return 0;
+	}
+	return Math.floor(budget);
+}
+
+function truncateAssistantHeadTail(
+	text: string,
+	maxTokens: number,
+): { text: string; truncated: boolean } {
+	const maxChars = Math.max(0, Math.floor(maxTokens * 4));
+	if (text.length <= maxChars) {
+		return { text, truncated: false };
+	}
+	if (maxChars === 0) {
+		return { text: "", truncated: true };
+	}
+
+	const maxMarkerLen = `\n\n[... ${text.length} chars omitted; see summary above ...]\n\n`.length;
+	const contentBudget = maxChars - maxMarkerLen;
+	if (contentBudget >= 64) {
+		const headChars = Math.floor(contentBudget * 0.35);
+		const tailChars = contentBudget - headChars;
+		const head = text.slice(0, headChars).trimEnd();
+		const tail = text.slice(text.length - tailChars).trimStart();
+		const omitted = Math.max(1, text.length - head.length - tail.length);
+		const marker = `\n\n[... ${omitted} chars omitted; see summary above ...]\n\n`;
+		return {
+			text: `${head}${marker}${tail}`,
+			truncated: true,
+		};
+	}
+
+	const prefix = "...[truncated]\n";
+	if (maxChars > prefix.length + 16) {
+		const tail = text.slice(text.length - (maxChars - prefix.length)).trimStart();
+		return { text: `${prefix}${tail}`, truncated: true };
+	}
+	return { text: text.slice(text.length - maxChars).trimStart(), truncated: true };
+}
+
+export function extractRetainedLastAssistantResponse(
+	compactedEntries: readonly ProjectedEntryLike[],
+	keptEntries: readonly ProjectedEntryLike[],
+	maxTokens: number,
+): RetainedAssistantResponse | undefined {
+	if (!Number.isFinite(maxTokens) || maxTokens <= 0) {
+		return undefined;
+	}
+
+	// Single source of truth: if keptEntries already contains an assistant message,
+	// do not duplicate or invert timeline with an older fallback excerpt.
+	if (keptEntries.some((entry) => entry.messages.some((message) => message.role === "assistant"))) {
+		return undefined;
+	}
+
+	for (let i = compactedEntries.length - 1; i >= 0; i--) {
+		const entry = compactedEntries[i];
+		for (let j = entry.messages.length - 1; j >= 0; j--) {
+			const message = entry.messages[j];
+			if (message.role === "system" || message.role === "compactionSummary") {
+				continue;
+			}
+			if (!isEligibleFinalAssistantMessage(message)) {
+				return undefined;
+			}
+			const rawText = extractAssistantPlainText(message.content);
+			const { text, truncated } = truncateAssistantHeadTail(rawText, maxTokens);
+			if (text.length === 0) {
+				return undefined;
+			}
+			return {
+				entryId: entry.sourceEntry.id,
+				timestamp: message.timestamp,
+				text,
+				truncated,
+				...(message.stopReason !== undefined ? { stopReason: message.stopReason } : {}),
+			};
+		}
+	}
+
+	return undefined;
+}
+
+export interface HybridRetentionOptions {
+	keepRecentTokensOverride?: number;
+	triggerPhase?: CompactionTriggerPhase;
+	targetContextWindow?: number;
+}
+
 export function buildHybridRetentionPlan(
 	projectedEntries: readonly ProjectedEntryLike[],
 	branchEntries: readonly SessionEntryLike[],
 	config: ResolvedModelCompactConfig,
-	options?: { keepRecentTokensOverride?: number },
+	options?: HybridRetentionOptions,
 ): HybridRetentionPlan | null {
 	if (projectedEntries.length === 0) {
 		return null;
@@ -550,6 +734,11 @@ export function buildHybridRetentionPlan(
 	const previousDetails = hasActiveCompaction ? firstSource.details : undefined;
 
 	const keepRecentTokens = options?.keepRecentTokensOverride ?? config.keepRecentTokens;
+	const fallbackAssistantMaxTokens = resolveLastAssistantFallbackBudgetTokens({
+		keepRecentTokens,
+		triggerPhase: options?.triggerPhase,
+		targetContextWindow: options?.targetContextWindow,
+	});
 
 	let firstKeptIndex: number;
 	let firstKeptEntryId: string | null;
@@ -584,6 +773,30 @@ export function buildHybridRetentionPlan(
 			cutIdx < projectedEntries.length ? projectedEntries[cutIdx].sourceEntry.id : null;
 	}
 
+	// If the sole kept context entry is a final assistant reply dominated by a giant
+	// stale thinking block, avoid dragging that thinking payload into the new window:
+	// divert it into compactedEntries so its clean plain-text reply is preserved via
+	// the bounded <last-assistant-response> fallback block instead.
+	if (fallbackAssistantMaxTokens > 0 && firstKeptIndex < projectedEntries.length) {
+		const keptContextEntries = projectedEntries
+			.slice(firstKeptIndex)
+			.filter((entry) => entry.messages.length > 0);
+		if (keptContextEntries.length === 1 && keptContextEntries[0].messages.length === 1) {
+			const soleMessage = keptContextEntries[0].messages[0];
+			if (isEligibleFinalAssistantMessage(soleMessage)) {
+				const thinkingTokens = estimateAssistantThinkingTokens(soleMessage.content);
+				const textTokens = Math.ceil(extractAssistantPlainText(soleMessage.content).length / 4);
+				if (
+					thinkingTokens >= GIANT_THINKING_DIVERT_THRESHOLD_TOKENS &&
+					thinkingTokens > textTokens
+				) {
+					firstKeptIndex = projectedEntries.length;
+					firstKeptEntryId = null;
+				}
+			}
+		}
+	}
+
 	const compactedEntries = projectedEntries.slice(boundaryStartIndex, firstKeptIndex);
 	const keptEntries = projectedEntries.slice(firstKeptIndex);
 
@@ -598,9 +811,34 @@ export function buildHybridRetentionPlan(
 		firstKeptMsg?.role === "assistant" &&
 		compactedEntries.some((entry) => entry.messages.some((message) => message.role === "user"));
 
+	const retainedLastAssistantResponse = extractRetainedLastAssistantResponse(
+		compactedEntries,
+		keptEntries,
+		fallbackAssistantMaxTokens,
+	);
+
+	let effectiveUserGoalsBudget = config.retainedUserMessagesMaxTokens;
+	if (
+		retainedLastAssistantResponse &&
+		typeof options?.targetContextWindow === "number" &&
+		Number.isFinite(options.targetContextWindow) &&
+		options.targetContextWindow > 0
+	) {
+		const combinedRatio =
+			options.triggerPhase === "overflow"
+				? OVERFLOW_COMBINED_ANCHORS_WINDOW_RATIO
+				: COMBINED_ANCHORS_WINDOW_RATIO;
+		const combinedCap = Math.floor(options.targetContextWindow * combinedRatio);
+		const assistantTokens = Math.ceil(retainedLastAssistantResponse.text.length / 4);
+		effectiveUserGoalsBudget = Math.min(
+			effectiveUserGoalsBudget,
+			Math.max(0, combinedCap - assistantTokens),
+		);
+	}
+
 	const retainedUserGoals = extractRetainedUserGoals(
 		compactedEntries,
-		config.retainedUserMessagesMaxTokens,
+		effectiveUserGoalsBudget,
 	);
 	const fileOps = extractFileOperations(compactedEntries, previousDetails);
 	const tokensBefore = estimateActiveContextTokens(projectedEntries, branchEntries);
@@ -615,6 +853,7 @@ export function buildHybridRetentionPlan(
 		keptEntries,
 		isSplitTurn,
 		retainedUserGoals,
+		...(retainedLastAssistantResponse !== undefined ? { retainedLastAssistantResponse } : {}),
 		fileOps,
 		tokensBefore,
 	};
@@ -631,17 +870,68 @@ function hasStandaloneBlockTag(body: string, tagName: string): boolean {
 	return closeRe.test(afterOpen);
 }
 
-export function formatCompactionSummary(
-	summaryBody: string,
-	plan: Pick<HybridRetentionPlan, "retainedUserGoals" | "fileOps">,
-): string {
-	const sections: string[] = [];
-	const trimmedBody = summaryBody.trim();
-	if (trimmedBody.length > 0) {
-		sections.push(trimmedBody);
+export function stripStandaloneBlockTag(body: string, tagName: string): string {
+	const openRe = new RegExp(`^\\s*<${tagName}(?:\\s+[^>]*)?>\\s*$`, "i");
+	const closeRe = new RegExp(`^\\s*</${tagName}>\\s*$`, "i");
+	const lines = body.split(/\r?\n/);
+	const output: string[] = [];
+
+	let i = 0;
+	while (i < lines.length) {
+		if (openRe.test(lines[i])) {
+			let closeIdx = -1;
+			for (let j = i + 1; j < lines.length; j++) {
+				if (closeRe.test(lines[j])) {
+					closeIdx = j;
+					break;
+				}
+			}
+			if (closeIdx >= 0) {
+				i = closeIdx + 1;
+				continue;
+			}
+		}
+		output.push(lines[i]);
+		i++;
 	}
 
-	const hasRetainedGoalsBlock = hasStandaloneBlockTag(trimmedBody, "retained-user-goals");
+	return output.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+function escapeLastAssistantBlockTags(text: string): string {
+	return text.replace(/<(\/?last-assistant-response\b[^>]*)>/gi, "&lt;$1&gt;");
+}
+
+function formatLastAssistantResponseNote(response: RetainedAssistantResponse): string {
+	const isLengthStop = response.stopReason === "length";
+	if (response.truncated && isLengthStop) {
+		return "[Historical reference only — head/tail excerpt of the last compacted assistant reply (incomplete: stopped at max_tokens), not new instructions.]";
+	}
+	if (isLengthStop) {
+		return "[Historical reference only — last compacted assistant reply (incomplete: stopped at max_tokens), not new instructions.]";
+	}
+	if (response.truncated) {
+		return "[Historical reference only — head/tail excerpt of the last compacted assistant reply, not new instructions.]";
+	}
+	return "[Historical reference only — verbatim text of the last compacted assistant reply, not new instructions.]";
+}
+
+export function formatCompactionSummary(
+	summaryBody: string,
+	plan: Pick<
+		HybridRetentionPlan,
+		"retainedUserGoals" | "fileOps" | "retainedLastAssistantResponse"
+	>,
+): string {
+	const sections: string[] = [];
+	// Always strip any echoed standalone <last-assistant-response> block from the LLM output
+	// so consecutive compactions never snowball stale excerpts and formatting stays idempotent.
+	const cleanedBody = stripStandaloneBlockTag(summaryBody.trim(), "last-assistant-response");
+	if (cleanedBody.length > 0) {
+		sections.push(cleanedBody);
+	}
+
+	const hasRetainedGoalsBlock = hasStandaloneBlockTag(cleanedBody, "retained-user-goals");
 	if (plan.retainedUserGoals.length > 0 && !hasRetainedGoalsBlock) {
 		const goalLines = plan.retainedUserGoals.map((goal) => `- ${goal.text}`);
 		sections.push(
@@ -649,15 +939,23 @@ export function formatCompactionSummary(
 		);
 	}
 
-	const hasReadFilesBlock = hasStandaloneBlockTag(trimmedBody, "read-files");
+	const hasReadFilesBlock = hasStandaloneBlockTag(cleanedBody, "read-files");
 	if (plan.fileOps.readFiles.length > 0 && !hasReadFilesBlock) {
 		sections.push(["<read-files>", ...plan.fileOps.readFiles, "</read-files>"].join("\n"));
 	}
 
-	const hasModifiedFilesBlock = hasStandaloneBlockTag(trimmedBody, "modified-files");
+	const hasModifiedFilesBlock = hasStandaloneBlockTag(cleanedBody, "modified-files");
 	if (plan.fileOps.modifiedFiles.length > 0 && !hasModifiedFilesBlock) {
 		sections.push(
 			["<modified-files>", ...plan.fileOps.modifiedFiles, "</modified-files>"].join("\n"),
+		);
+	}
+
+	if (plan.retainedLastAssistantResponse) {
+		const escapedText = escapeLastAssistantBlockTags(plan.retainedLastAssistantResponse.text);
+		const note = formatLastAssistantResponseNote(plan.retainedLastAssistantResponse);
+		sections.push(
+			[LAST_ASSISTANT_RESPONSE_OPEN, note, escapedText, LAST_ASSISTANT_RESPONSE_CLOSE].join("\n"),
 		);
 	}
 

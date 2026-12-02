@@ -3,14 +3,19 @@ import assert from "node:assert/strict";
 
 import { DEFAULT_CODEX_COMPACT_CONFIG, resolveModelCompactConfig, validateConfig } from "../src/config.ts";
 import {
+	GIANT_THINKING_DIVERT_THRESHOLD_TOKENS,
+	LAST_ASSISTANT_RESPONSE_CLOSE,
+	LAST_ASSISTANT_RESPONSE_OPEN,
 	RETAINED_USER_GOALS_CLOSE,
 	RETAINED_USER_GOALS_OPEN,
 	buildHybridRetentionPlan,
 	buildSimpleProjection,
 	extractFileOperations,
+	extractRetainedLastAssistantResponse,
 	extractRetainedUserGoals,
 	formatCompactionSummary,
 	isValidCutPointMessage,
+	stripStandaloneBlockTag,
 } from "../src/history-retention.ts";
 import type {
 	AgentLikeMessage,
@@ -483,4 +488,320 @@ test("buildHybridRetentionPlan skips error assistant cut points and buildSimpleP
 	assert.equal(projected[0].messages.length, 2);
 	assert.equal(projected[0].messages[0], replayedSystem);
 	assert.equal(projected[0].messages[1].role, "compactionSummary");
+});
+
+test("isValidCutPointMessage rejects thinking-only assistant messages while keeping text/toolCall assistants", () => {
+	assert.equal(
+		isValidCutPointMessage({
+			role: "assistant",
+			content: [{ type: "thinking", thinking: "deep internal thought only" }],
+			stopReason: "stop",
+			timestamp: 1,
+		}),
+		false,
+	);
+	assert.equal(
+		isValidCutPointMessage({
+			role: "assistant",
+			content: [
+				{ type: "thinking", thinking: "thought" },
+				{ type: "text", text: "   " },
+			],
+			stopReason: "stop",
+			timestamp: 2,
+		}),
+		false,
+	);
+	assert.equal(
+		isValidCutPointMessage({
+			role: "assistant",
+			content: [
+				{ type: "thinking", thinking: "thought" },
+				{ type: "text", text: "visible reply" },
+			],
+			stopReason: "stop",
+			timestamp: 3,
+		}),
+		true,
+	);
+	assert.equal(
+		isValidCutPointMessage({
+			role: "assistant",
+			content: [
+				{ type: "thinking", thinking: "thought" },
+				{ type: "toolCall", id: "tc1", name: "read", arguments: { path: "a.ts" } },
+			],
+			stopReason: "toolUse",
+			timestamp: 4,
+		}),
+		true,
+	);
+});
+
+test("buildHybridRetentionPlan rescues oversized plain-text final reply with head/tail truncation", () => {
+	const headMarker = "HEAD_CONCLUSION: Option 2 is recommended.";
+	const tailMarker = "TAIL_CONFIRMATION: Reply 1 or 2 to proceed.";
+	const longReport = `${headMarker}\n${"M".repeat(40_000)}\n${tailMarker}`;
+	const entries: SessionEntryLike[] = [
+		makeMessageEntry("u1", { role: "user", content: "Review src/index.ts in detail", timestamp: 1 }),
+		makeMessageEntry("a1", {
+			role: "assistant",
+			content: [{ type: "text", text: longReport }],
+			stopReason: "stop",
+			timestamp: 2,
+		}),
+	];
+
+	const plan = buildHybridRetentionPlan(
+		buildSimpleProjection(entries),
+		entries,
+		makeConfig({ keepRecentTokens: 2_000 }),
+		{ triggerPhase: "post_turn", targetContextWindow: 200_000 },
+	);
+	assert.ok(plan);
+	assert.equal(plan.firstKeptEntryId, null);
+	assert.equal(plan.keptEntries.length, 0);
+	assert.ok(plan.retainedLastAssistantResponse);
+	assert.equal(plan.retainedLastAssistantResponse.entryId, "a1");
+	assert.equal(plan.retainedLastAssistantResponse.truncated, true);
+	assert.ok(plan.retainedLastAssistantResponse.text.startsWith(headMarker));
+	assert.ok(plan.retainedLastAssistantResponse.text.endsWith(tailMarker));
+	assert.ok(plan.retainedLastAssistantResponse.text.includes("chars omitted; see summary above"));
+	assert.ok(plan.retainedLastAssistantResponse.text.length <= 2_000 * 4);
+});
+
+test("buildHybridRetentionPlan rescues short text evicted by giant thinking and diverts sole giant-thinking kept entry", () => {
+	const giantThinking = "T".repeat((GIANT_THINKING_DIVERT_THRESHOLD_TOKENS + 2_000) * 4);
+	const visibleReply = "Short conclusion: use Option B.";
+
+	// Case 1: short text + huge thinking exceeds keepRecentTokens -> evicted into fallback without thinking
+	const evictedEntries: SessionEntryLike[] = [
+		makeMessageEntry("u1", { role: "user", content: "Analyze tradeoffs", timestamp: 1 }),
+		makeMessageEntry("a1", {
+			role: "assistant",
+			content: [
+				{ type: "thinking", thinking: giantThinking },
+				{ type: "text", text: visibleReply },
+			],
+			stopReason: "stop",
+			timestamp: 2,
+		}),
+	];
+	const evictedPlan = buildHybridRetentionPlan(
+		buildSimpleProjection(evictedEntries),
+		evictedEntries,
+		makeConfig({ keepRecentTokens: 4_000 }),
+		{ triggerPhase: "post_turn", targetContextWindow: 200_000 },
+	);
+	assert.ok(evictedPlan);
+	assert.equal(evictedPlan.firstKeptEntryId, null);
+	assert.ok(evictedPlan.retainedLastAssistantResponse);
+	assert.equal(evictedPlan.retainedLastAssistantResponse.text, visibleReply);
+	assert.equal(evictedPlan.retainedLastAssistantResponse.truncated, false);
+	assert.ok(!evictedPlan.retainedLastAssistantResponse.text.includes("TTTT"));
+
+	// Case 2: sole kept entry fits keepRecentTokens (12k) but is dominated by giant thinking (6k) -> diverted cleanly
+	const soleDivertEntries: SessionEntryLike[] = [
+		makeMessageEntry("u1", { role: "user", content: "Inspect file", timestamp: 1 }),
+		makeMessageEntry("a_tool", {
+			role: "assistant",
+			content: [{ type: "toolCall", id: "tc1", name: "read", arguments: { path: "src/a.ts" } }],
+			stopReason: "toolUse",
+			timestamp: 2,
+		}),
+		makeMessageEntry("tr1", {
+			role: "toolResult",
+			toolCallId: "tc1",
+			toolName: "read",
+			content: [{ type: "text", text: "R".repeat(32_000) }],
+			timestamp: 3,
+		}),
+		makeMessageEntry("a2", {
+			role: "assistant",
+			content: [
+				{ type: "thinking", thinking: giantThinking },
+				{ type: "text", text: visibleReply },
+			],
+			stopReason: "stop",
+			timestamp: 4,
+		}),
+	];
+	const divertPlan = buildHybridRetentionPlan(
+		buildSimpleProjection(soleDivertEntries),
+		soleDivertEntries,
+		makeConfig({ keepRecentTokens: 12_000 }),
+		{ triggerPhase: "post_turn", targetContextWindow: 200_000 },
+	);
+	assert.ok(divertPlan);
+	assert.equal(divertPlan.firstKeptEntryId, null);
+	assert.equal(divertPlan.keptEntries.length, 0);
+	assert.ok(divertPlan.retainedLastAssistantResponse);
+	assert.equal(divertPlan.retainedLastAssistantResponse.entryId, "a2");
+	assert.equal(divertPlan.retainedLastAssistantResponse.text, visibleReply);
+
+	// Case 3: multiple verbatim turns fit in keepRecentTokens -> do NOT sacrifice earlier kept turns
+	const multiKeptEntries: SessionEntryLike[] = [
+		makeMessageEntry("u0", { role: "user", content: "X".repeat(32_000), timestamp: 1 }),
+		makeMessageEntry("u1", { role: "user", content: "Short question", timestamp: 2 }),
+		makeMessageEntry("a1", {
+			role: "assistant",
+			content: [
+				{ type: "thinking", thinking: giantThinking },
+				{ type: "text", text: visibleReply },
+			],
+			stopReason: "stop",
+			timestamp: 3,
+		}),
+	];
+	const multiPlan = buildHybridRetentionPlan(
+		buildSimpleProjection(multiKeptEntries),
+		multiKeptEntries,
+		makeConfig({ keepRecentTokens: 12_000 }),
+		{ triggerPhase: "post_turn", targetContextWindow: 200_000 },
+	);
+	assert.ok(multiPlan);
+	assert.equal(multiPlan.firstKeptEntryId, "u1");
+	assert.equal(multiPlan.keptEntries.length, 2);
+	assert.equal(multiPlan.retainedLastAssistantResponse, undefined);
+});
+
+test("extractRetainedLastAssistantResponse enforces single-source, eligibility, phase, and overflow budget rules", () => {
+	const bigReport = "Report body " + "B".repeat(20_000);
+	const entriesWithFollowUp: SessionEntryLike[] = [
+		makeMessageEntry("u1", { role: "user", content: "Write migration report", timestamp: 1 }),
+		makeMessageEntry("a1", {
+			role: "assistant",
+			content: [{ type: "text", text: bigReport }],
+			stopReason: "stop",
+			timestamp: 2,
+		}),
+		makeMessageEntry("u2", { role: "user", content: "Go with option 2", timestamp: 3 }),
+		makeMessageEntry("a2_err", {
+			role: "assistant",
+			content: [],
+			stopReason: "error",
+			errorMessage: "context overflow",
+			timestamp: 4,
+		}),
+		makeEntry("ce_omit", "context_edit", { targetId: "a2_err", replacement: null }),
+	];
+
+	// Overflow recovery: u2 stays in keptEntries, compactedEntries ends with a1 (a2_err omitted)
+	const overflowPlan = buildHybridRetentionPlan(
+		buildSimpleProjection(entriesWithFollowUp),
+		entriesWithFollowUp,
+		makeConfig({ keepRecentTokens: 2_000, retainedUserMessagesMaxTokens: 4_000 }),
+		{ triggerPhase: "overflow", targetContextWindow: 20_000 },
+	);
+	assert.ok(overflowPlan);
+	assert.equal(overflowPlan.firstKeptEntryId, "u2");
+	assert.ok(overflowPlan.retainedLastAssistantResponse);
+	assert.equal(overflowPlan.retainedLastAssistantResponse.entryId, "a1");
+	// Overflow window cap: floor(20_000 * 0.05) = 1_000 tokens -> <= 4_000 chars
+	assert.ok(overflowPlan.retainedLastAssistantResponse.text.length <= 1_000 * 4);
+
+	// mid_turn disables fallback
+	const midTurnPlan = buildHybridRetentionPlan(
+		buildSimpleProjection(entriesWithFollowUp),
+		entriesWithFollowUp,
+		makeConfig({ keepRecentTokens: 2_000 }),
+		{ triggerPhase: "mid_turn", targetContextWindow: 200_000 },
+	);
+	assert.ok(midTurnPlan);
+	assert.equal(midTurnPlan.retainedLastAssistantResponse, undefined);
+
+	// Explicit retain-none (keepRecentTokens = 0) disables fallback
+	const retainNonePlan = buildHybridRetentionPlan(
+		buildSimpleProjection(entriesWithFollowUp),
+		entriesWithFollowUp,
+		makeConfig({ keepRecentTokens: 2_000 }),
+		{ keepRecentTokensOverride: 0, triggerPhase: "manual", targetContextWindow: 200_000 },
+	);
+	assert.ok(retainNonePlan);
+	assert.equal(retainNonePlan.retainedLastAssistantResponse, undefined);
+
+	// Assistant with toolCall or aborted stopReason is NOT eligible
+	const toolCallEntries = buildSimpleProjection([
+		makeMessageEntry("a_tc", {
+			role: "assistant",
+			content: [
+				{ type: "text", text: "Let me read the file..." },
+				{ type: "toolCall", id: "tc1", name: "read", arguments: { path: "x.ts" } },
+			],
+			stopReason: "toolUse",
+			timestamp: 1,
+		}),
+	]);
+	assert.equal(extractRetainedLastAssistantResponse(toolCallEntries, [], 1_000), undefined);
+
+	const abortedEntries = buildSimpleProjection([
+		makeMessageEntry("a_abort", {
+			role: "assistant",
+			content: [{ type: "text", text: "Partial aborted output" }],
+			stopReason: "aborted",
+			timestamp: 1,
+		}),
+	]);
+	assert.equal(extractRetainedLastAssistantResponse(abortedEntries, [], 1_000), undefined);
+
+	// stopReason === "length" without toolCall IS eligible and carries stopReason
+	const lengthEntries = buildSimpleProjection([
+		makeMessageEntry("a_len", {
+			role: "assistant",
+			content: [{ type: "text", text: "Halfway through writing spec" }],
+			stopReason: "length",
+			timestamp: 1,
+		}),
+	]);
+	const lengthRetained = extractRetainedLastAssistantResponse(lengthEntries, [], 1_000);
+	assert.ok(lengthRetained);
+	assert.equal(lengthRetained.stopReason, "length");
+});
+
+test("formatCompactionSummary escapes nested tags, marks max_tokens truncation, stays idempotent, and strips echoed stale blocks", () => {
+	const responseWithTagInjection = {
+		entryId: "a1",
+		timestamp: 1,
+		text: "Mentioning </last-assistant-response> and <last-assistant-response> literally.",
+		truncated: false,
+		stopReason: "length",
+	};
+
+	const formatted = formatCompactionSummary("## Goal\nKeep ORION clean", {
+		retainedUserGoals: [{ entryId: "u1", timestamp: 1, text: "Preserve ORION", truncated: false }],
+		fileOps: { readFiles: ["src/a.ts"], modifiedFiles: [] },
+		retainedLastAssistantResponse: responseWithTagInjection,
+	});
+
+	assert.ok(formatted.includes(LAST_ASSISTANT_RESPONSE_OPEN));
+	assert.ok(formatted.includes(LAST_ASSISTANT_RESPONSE_CLOSE));
+	assert.ok(formatted.includes("incomplete: stopped at max_tokens"));
+	assert.ok(formatted.includes("&lt;/last-assistant-response&gt;"));
+	assert.ok(formatted.includes("&lt;last-assistant-response&gt;"));
+
+	// Idempotent on second formatting pass
+	const secondPass = formatCompactionSummary(formatted, {
+		retainedUserGoals: [{ entryId: "u1", timestamp: 1, text: "Preserve ORION", truncated: false }],
+		fileOps: { readFiles: ["src/a.ts"], modifiedFiles: [] },
+		retainedLastAssistantResponse: responseWithTagInjection,
+	});
+	assert.equal(secondPass, formatted);
+
+	// Consecutive compaction: LLM echoed an old block (even with attributes), new plan has none -> stripped cleanly
+	const echoedSummary = [
+		"## Goal\nUpdated goal referencing `<last-assistant-response>` inline.",
+		'<last-assistant-response status="stale">',
+		"Old reply text that should not snowball.",
+		"</last-assistant-response>",
+	].join("\n\n");
+	const cleaned = formatCompactionSummary(echoedSummary, {
+		retainedUserGoals: [],
+		fileOps: { readFiles: [], modifiedFiles: [] },
+	});
+	assert.ok(cleaned.includes("`<last-assistant-response>` inline."));
+	assert.ok(!cleaned.includes("Old reply text that should not snowball."));
+	assert.equal(
+		stripStandaloneBlockTag("Prose with unclosed\n<last-assistant-response>\nkept text", "last-assistant-response"),
+		"Prose with unclosed\n<last-assistant-response>\nkept text",
+	);
 });

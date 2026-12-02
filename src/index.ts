@@ -370,12 +370,11 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 			}
 			const plan =
 				args.precomputedPlan ??
-				buildHybridRetentionPlan(
-					projection,
-					args.branchEntries,
-					retentionResolved,
-					keepRecentTokensOverride !== undefined ? { keepRecentTokensOverride } : undefined,
-				);
+				buildHybridRetentionPlan(projection, args.branchEntries, retentionResolved, {
+					...(keepRecentTokensOverride !== undefined ? { keepRecentTokensOverride } : {}),
+					triggerPhase: args.triggerPhase,
+					targetContextWindow: retentionModel.contextWindow,
+				});
 
 			if (!plan) {
 				return null;
@@ -421,6 +420,7 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 				readFiles: plan.fileOps.readFiles,
 				modifiedFiles: plan.fileOps.modifiedFiles,
 				retainedUserGoalCount: plan.retainedUserGoals.length,
+				...(plan.retainedLastAssistantResponse ? { retainedLastAssistantResponse: true } : {}),
 				preTrimmedToolResults: result.preTrimmedToolResults,
 				droppedOldestGroups: result.droppedOldestGroups,
 				cacheReadTokens: result.cacheReadTokens,
@@ -510,7 +510,10 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 			if (branchEntries.length === 0) {
 				return false;
 			}
-			const plan = buildHybridRetentionPlan(projection, branchEntries, resolved);
+			const plan = buildHybridRetentionPlan(projection, branchEntries, resolved, {
+				triggerPhase: "async",
+				targetContextWindow: currentModel.contextWindow,
+			});
 			if (!plan) {
 				return false;
 			}
@@ -570,6 +573,7 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 						readFiles: plan.fileOps.readFiles,
 						modifiedFiles: plan.fileOps.modifiedFiles,
 						retainedUserGoalCount: plan.retainedUserGoals.length,
+						...(plan.retainedLastAssistantResponse ? { retainedLastAssistantResponse: true } : {}),
 						preTrimmedToolResults: result.preTrimmedToolResults,
 						droppedOldestGroups: result.droppedOldestGroups,
 						cacheReadTokens: result.cacheReadTokens,

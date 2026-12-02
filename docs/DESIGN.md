@@ -2,7 +2,7 @@
 
 > - **Project**: `pi-codex-compact`（codename: **ORION**）
 > - **Status**: Active（活架构与契约规范）
-> - **Synced-Baseline**: `eb1e686`（2026-11-27）
+> - **Synced-Baseline**: `14c7610`（2026-12-03）
 > - **Target-Runtime**: Pi v1.6.1 / Node `>=22`（原生 Type-Stripping，当前验证环境 Node 26）
 > - **SSOT-Pointers**: 类型契约见 `src/types.ts`；默认配置见 `src/config.ts`；用户配置与命令说明见 `README.md`
 > - **Owner**: Main Session（Architect / Integrator）
@@ -35,8 +35,9 @@
    - 安装前由 `resolveAsyncInstall()` 严格校验一致性：同一分支（`snapshotLeafId` 仍在分支且前置条目未被篡改）、期间无新 compaction、无作用于快照前缀的 `context_edit`、模型未变化；同时由 `sessionEpoch` 防止 `session_start` / `session_tree` / `session_compact` / `session_shutdown` 发生在等待中途导致脏写入。
    - 若计划为 retain-none 且并发期间产生了 live suffix，`firstKeptEntryId` 自动对齐到 live suffix 的合法起点（若开头是 `toolResult` 则回溯至对应 `assistant(toolCall)`，孤儿 `toolResult` 则判定候选失效），保证并发期间的新回复与工具结果 100% 不丢失。
 5. **混合保留策略 + 100% Pi 原生兼容（Hybrid Retention）**
-   - 合法切点校验（`isValidCutPointMessage`）：绝不切在 `toolResult`、`system`、`compactionSummary` 或 `error` / `aborted` / 空内容的 `assistant` 消息上。
+   - 合法切点校验（`isValidCutPointMessage`）：绝不切在 `toolResult`、`system`、`compactionSummary` 或 `error` / `aborted` / 空内容 / 纯 `thinking` 的 `assistant` 消息上。
    - 通过 `firstKeptEntryId` 原样保留最近 `keepRecentTokens` 的完整交互后缀；从被压缩区间按 `retainedUserMessagesMaxTokens` 倒序提取历史用户原话锚点（过滤低信号确认/继续语并去重，最终按时间顺序输出），以 `<retained-user-goals>` 嵌入摘要。
+   - **最后一轮纯文本回复有界兜底（`<last-assistant-response>`）**：当最后一条不含 `toolCall`、非 `error`/`aborted` 的最终 `assistant` 回复落入被压缩区（例如单条超 `keepRecentTokens`、降窗收紧，或唯一保留条目被巨型 `thinking`（`>= 4000` tokens 且大于正文）主导而主动转入兜底），且 `keptEntries` 中无更新的 `assistant` 消息、非 `mid_turn` 且 `keepRecentTokens > 0` 时，程序确定性剥离 `thinking`、按阶段与目标窗口比例上限（常规 `min(3000, 10% window)`、`overflow` `min(1500, 5% window)`，并与 `<retained-user-goals>` 共享小窗锚点总预算）做 35%/65% 头尾截断，转义同名标签并附“仅供历史参考、非新指令”标注后写入摘要尾部；连续压缩时先让总结模型吸收旧块事实，再由 `formatCompactionSummary` 剥离模型可能回显的旧块，防止滚雪球。
    - 确定性累积追踪 `<read-files>`（仅真实读文件工具，不含目录/搜索工具）与 `<modified-files>`（含解析 `codemode` 内的 `tools.read/write/edit` 调用）。
    - **不在 `context` 钩子篡改消息列表**：零额外 Prompt Cache 失效、状态栏 Token 估算准确、禁用插件后 `pi --resume` 100% 原生可用。
 
@@ -51,7 +52,7 @@
 | `src/types.ts` | 全部共享结构化类型契约（单一事实源） | 零依赖（纯 TypeScript 类型） |
 | `src/config.ts` | 默认配置、全局/项目配置读取与校验、环境变量覆盖、`modelOverrides` 深合并与每模型解析（`DEFAULT_CODEX_COMPACT_CONFIG`、`validateConfig`、`loadCodexCompactConfig`、`resolveModelCompactConfig`） | `node:fs`、`node:os`、`node:path`、`./types.ts` |
 | `src/token-window.ts` | 窗口状态机（`WindowState`）、基线记录、窗口推进、Token 估算与触发决策（`WINDOW_STATE_CUSTOM_TYPE`、`restoreWindowStateFromEntries`、`estimateActiveContextTokens`、`recordServerUsageBaseline`、`advanceWindowState`、`computeContextWindowStatus`、`evaluateCompactionTrigger`） | 仅 `./types.ts` |
-| `src/history-retention.ts` | 简易会话投影（含 `context_edit` / compaction `systemMessage` / `custom_message` / `branch_summary`）、合法切点查找、混合保留规划、用户原话锚点提取、文件操作累积追踪、最终摘要格式化（`buildSimpleProjection`、`isValidCutPointMessage`、`extractFileOperations`、`extractRetainedUserGoals`、`buildHybridRetentionPlan`、`formatCompactionSummary`） | `./token-window.ts`、`./types.ts` |
+| `src/history-retention.ts` | 简易会话投影（含 `context_edit` / compaction `systemMessage` / `custom_message` / `branch_summary`）、合法切点查找、混合保留规划（含巨型 `thinking` 分流与最后纯文本回复有界兜底）、用户原话锚点提取、文件操作累积追踪、最终摘要格式化与块幂等净化（`buildSimpleProjection`、`isValidCutPointMessage`、`extractFileOperations`、`extractRetainedUserGoals`、`extractRetainedLastAssistantResponse`、`buildHybridRetentionPlan`、`stripStandaloneBlockTag`、`formatCompactionSummary`） | `./token-window.ts`、`./types.ts` |
 | `src/summarizer.ts` | 缓存友好同前缀请求构造、Pi v1.6.1 兼容消息转换、事前大工具输出裁剪、上下文溢出识别、成组去头重试、增量更新 Prompt、截断/空响应/toolUse 校验、序列化文本兜底（`convertAgentMessagesToLlm`、`preTrimLargeToolResults`、`dropOldestMessageGroup`、`serializeMessagesForFallback`、`isContextOverflowErrorMessage`、`summarizeForCompaction`） | 仅 `./types.ts` |
 | `src/async-compactor.ts` | 后台单飞异步压缩生命周期、`AbortController` 管理、去重/取代/等待、分支与 live suffix 一致性校验（`AsyncCompactor`、`resolveAsyncInstall`） | 仅 `./types.ts` |
 | `src/ui-status.ts` | TUI 状态栏格式化（统一格式 `7.6%/1.0M (auto 0)` 与阈值着色 `resolveStatusBarColor`）、`pi-custom-footer` 事件常量、详细报告格式化、`/codex-compact` 命令参数解析（`status` / `now` / `toggle` / `on` / `off` / `config` / `reset-window` / `help`） | 仅 `./types.ts` |
@@ -139,6 +140,7 @@
 | 2026-11-25 | `008a678` | **保留 Pi 1.6 系统前缀**：`convertAgentMessagesToLlm` 新增 `preserveSystemMessages` 选项，原样透传前置与对话中 `role: "system"`（含 `sections` / `toolsAdded`），避免破坏 Prompt Cache 前缀；增强 `codemode` 文件提取与 `isValidCutPointMessage` 过滤。 |
 | 2026-11-25 | `ba0b2b9` | **初始同前缀请求省略 `toolChoice`**：废弃“首请求强制 `toolChoice: "none"`”的初始设计，因 Gemini / Bedrock / Anthropic 变更 `toolChoice` 会导致 KV Cache 失效；改为仅在模型误返回 `stopReason: "toolUse"` 时才带 `toolChoice: "none"` 重试一次。同时收窄 `READ_TOOL_NAMES` 并扩充低信号用户消息过滤表。 |
 | 2026-11-27 | `ec55143` | **Pi v1.6.1 协议对齐**：对齐 `bashExecution` 文本格式、`fullOutputError` 截断提示、`branchSummary` / `compactionSummary` 包装结构及 `request_too_large` 边界正则，保持同前缀消息与宿主字节级一致。 |
+| 2026-12-03 | `14c7610+` | **最后一轮纯文本回复有界兜底（零侵入投影层）**：放弃在 `context` 钩子或 `context_edit` 动态改写历史条目 `thinking` 及复杂的 `isSplitTurn` 回溯配对（避免 Prompt Cache 击穿与会话树污染）；改为在 `history-retention.ts` 实现单源双通道兜底——单条超预算、降窗收紧或唯一保留条目被巨型 `thinking` 主导时，剥离 `thinking` 并将纯文本头尾截断写入摘要尾部 `<last-assistant-response>` 块（按阶段限额、转义防注入、连续压缩吸收后剥离旧块），同时修复 `isValidCutPointMessage` 误放行纯 `thinking` 消息。 |
 
 ---
 

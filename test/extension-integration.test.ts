@@ -1333,4 +1333,178 @@ describe("pi-codex-compact extension integration", () => {
 			h.cleanup();
 		}
 	});
+
+	it("14. post_turn compaction rescues short reply evicted by giant thinking and strips echoed block on next compaction", async () => {
+		let callCount = 0;
+		const h = createMockPiHarness({
+			model: { provider: "openai", id: "gpt-5", contextWindow: 100_000 },
+			configOverride: {
+				autoCompactPercent: 90,
+				postTurnPercent: 80,
+				asyncEnabled: false,
+				keepRecentTokens: 4_000,
+				retainedUserMessagesMaxTokens: 2_000,
+			},
+			onStreamSimple: async () => {
+				callCount++;
+				if (callCount === 1) {
+					return {
+						role: "assistant",
+						content: [{ type: "text", text: "## Goal\nCompare caching designs." }],
+						stopReason: "stop",
+						usage: makeUsage(8_000, 120),
+						timestamp: Date.now(),
+					};
+				}
+				// Compaction #2: simulate an LLM that echoes the previous <last-assistant-response> block
+				return {
+					role: "assistant",
+					content: [
+						{
+							type: "text",
+							text: [
+								"## Goal\nDesign 2 implemented.",
+								"<last-assistant-response>",
+								"Stale echoed reply from window 1.",
+								"</last-assistant-response>",
+							].join("\n\n"),
+						},
+					],
+					stopReason: "stop",
+					usage: makeUsage(10_000, 150),
+					timestamp: Date.now(),
+				};
+			},
+		});
+		try {
+			await h.emitSessionStart();
+
+			h.appendMessage({ role: "user", content: "Compare caching designs and pick one.", timestamp: 1 });
+			const giantThinkingMsg: AssistantLikeMessage = {
+				role: "assistant",
+				content: [
+					{ type: "thinking", thinking: "SECRET_REASONING_".repeat(2_000) },
+					{ type: "text", text: "Final recommendation: adopt Design 2 with bounded fallback." },
+				],
+				stopReason: "stop",
+				usage: makeUsage(82_000, 400),
+				timestamp: 2,
+			};
+			h.appendMessage(giantThinkingMsg);
+
+			// Compaction #1: post_turn rescues clean plain text into <last-assistant-response>
+			const settled1 = await h.emitAgentBeforeSettle();
+			assert.ok(settled1?.entries?.length === 2);
+			const comp1 = settled1.entries[0];
+			assert.equal(comp1.type, "compaction");
+			assert.equal(comp1.firstKeptEntryId, null);
+			const details1 = comp1.details as CodexCompactionDetails;
+			assert.equal(details1.retainedLastAssistantResponse, true);
+			assert.match(comp1.summary, /<last-assistant-response>/);
+			assert.match(comp1.summary, /Final recommendation: adopt Design 2 with bounded fallback\./);
+			assert.doesNotMatch(comp1.summary, /SECRET_REASONING_/);
+
+			// Turn 2: large user message + short assistant reply (short reply fits in keptEntries)
+			h.appendMessage({ role: "user", content: "Implement Design 2 " + "x".repeat(20_000), timestamp: 3 });
+			const shortReply: AssistantLikeMessage = {
+				role: "assistant",
+				content: [{ type: "text", text: "Implemented Design 2 cleanly." }],
+				stopReason: "stop",
+				usage: makeUsage(83_000, 100),
+				timestamp: 4,
+			};
+			h.appendMessage(shortReply);
+
+			const settled2 = await h.emitAgentBeforeSettle();
+			assert.ok(settled2?.entries?.length === 2);
+			const comp2 = settled2.entries[0];
+			const details2 = comp2.details as CodexCompactionDetails;
+			assert.equal(details2.retainedLastAssistantResponse, undefined);
+			assert.doesNotMatch(comp2.summary, /<last-assistant-response>/);
+			assert.doesNotMatch(comp2.summary, /Stale echoed reply from window 1\./);
+
+			// Verify the summarizer input for Compaction #2 DID receive window 1's <last-assistant-response>
+			// in <previous-summary> so facts could be absorbed before stripping!
+			const lastCallMessages = h.streamCalls[1].context.messages as Array<{ role: string; content: unknown }>;
+			const instructionMsg = lastCallMessages[lastCallMessages.length - 1];
+			assert.match(JSON.stringify(instructionMsg.content), /Final recommendation: adopt Design 2/);
+		} finally {
+			h.cleanup();
+		}
+	});
+
+	it("15. overflow recovery preserves compacted report excerpt before kept user follow-up, while mid_turn omits fallback", async () => {
+		const h = createMockPiHarness({
+			model: { provider: "openai", id: "gpt-5", contextWindow: 100_000 },
+			configOverride: {
+				autoCompactPercent: 90,
+				asyncEnabled: false,
+				keepRecentTokens: 2_000,
+			},
+		});
+		try {
+			await h.emitSessionStart();
+
+			h.appendMessage({ role: "user", content: "Produce full audit report", timestamp: 1 });
+			h.appendMessage({
+				role: "assistant",
+				content: [{ type: "text", text: "AUDIT_START\n" + "D".repeat(24_000) + "\nAUDIT_END_OPTIONS" }],
+				stopReason: "stop",
+				usage: makeUsage(60_000, 6_000),
+				timestamp: 2,
+			});
+			const followUpUser = h.appendMessage({
+				role: "user",
+				content: "Proceed with option 2 from the audit",
+				timestamp: 3,
+			});
+
+			const overflowResult = await h.emitSessionBeforeCompact({ reason: "overflow" });
+			assert.ok(overflowResult?.compaction);
+			assert.equal(overflowResult.compaction.firstKeptEntryId, followUpUser.id);
+			const overflowDetails = overflowResult.compaction.details as CodexCompactionDetails;
+			assert.equal(overflowDetails.triggerPhase, "overflow");
+			assert.equal(overflowDetails.retainedLastAssistantResponse, true);
+			assert.match(overflowResult.compaction.summary, /<last-assistant-response>/);
+			assert.match(overflowResult.compaction.summary, /AUDIT_START/);
+			assert.match(overflowResult.compaction.summary, /AUDIT_END_OPTIONS/);
+
+			// Verify mid_turn does NOT emit <last-assistant-response> even when last message is oversized plain text
+			const hMid = createMockPiHarness({
+				model: { provider: "openai", id: "gpt-5", contextWindow: 100_000 },
+				configOverride: {
+					autoCompactPercent: 85,
+					asyncEnabled: false,
+					keepRecentTokens: 1_000,
+				},
+			});
+			try {
+				await hMid.emitSessionStart();
+				hMid.appendMessage({ role: "user", content: "Run checks", timestamp: 1 });
+				const bigMidAssistant: AssistantLikeMessage = {
+					role: "assistant",
+					content: [{ type: "text", text: "MID_BIG_" + "Z".repeat(12_000) }],
+					stopReason: "stop",
+					usage: makeUsage(90_000, 3_000),
+					timestamp: 2,
+				};
+				hMid.appendMessage(bigMidAssistant);
+				const midBoundary = await hMid.emitTurnEnd({
+					message: bigMidAssistant,
+					outcome: "completed",
+					canContinue: true,
+				});
+				assert.ok(midBoundary?.entries?.length === 2);
+				const midComp = midBoundary.entries[0];
+				const midDetails = midComp.details as CodexCompactionDetails;
+				assert.equal(midDetails.triggerPhase, "mid_turn");
+				assert.equal(midDetails.retainedLastAssistantResponse, undefined);
+				assert.doesNotMatch(midComp.summary, /<last-assistant-response>/);
+			} finally {
+				hMid.cleanup();
+			}
+		} finally {
+			h.cleanup();
+		}
+	});
 });

@@ -68,6 +68,7 @@ IMPORTANT:
 - Do NOT continue executing tasks, writing code, or replying to the user as if continuing the conversation.
 - Output ONLY the updated structured checkpoint summary using the exact headings below.
 - Preserve still-relevant file paths, symbol names, constraints, key decisions, and unresolved error details from the previous summary.
+- Incorporate still-relevant facts from any <retained-user-goals> or <last-assistant-response> blocks in the previous summary into the structured sections above; do NOT copy those XML blocks verbatim.
 - Move newly completed items from "In Progress" or "Next Steps" into "Done", remove obsolete items, and reflect the latest state accurately.
 
 Use this exact Markdown structure:

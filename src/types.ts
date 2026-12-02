@@ -276,6 +276,8 @@ export interface WindowState {
 
 export type TriggerPhase = "pre_turn" | "mid_turn" | "post_turn";
 
+export type CompactionTriggerPhase = TriggerPhase | "manual" | "overflow" | "async";
+
 export type TriggerAction =
 	| "none"
 	| "model_downshift"
@@ -334,6 +336,14 @@ export interface RetainedUserGoal {
 	truncated: boolean;
 }
 
+export interface RetainedAssistantResponse {
+	entryId: string;
+	timestamp: number;
+	text: string;
+	truncated: boolean;
+	stopReason?: string;
+}
+
 export interface HybridRetentionPlan {
 	/** Entry ID of the first kept entry in the recent verbatim suffix (null => retain-none). */
 	firstKeptEntryId: string | null;
@@ -353,6 +363,12 @@ export interface HybridRetentionPlan {
 	isSplitTurn: boolean;
 	/** Historical verbatim user goals extracted from compactedEntries within budget. */
 	retainedUserGoals: RetainedUserGoal[];
+	/**
+	 * Bounded plain-text excerpt of the last final assistant response when it fell
+	 * into compactedEntries instead of keptEntries (e.g. oversized report, giant
+	 * thinking block, or tight downshift budget).
+	 */
+	retainedLastAssistantResponse?: RetainedAssistantResponse;
 	/** Cumulative read/modified files across previous compaction + compactedEntries. */
 	fileOps: TrackedFileOperations;
 	/** Estimated context tokens before compaction. */
@@ -413,13 +429,14 @@ export interface SummarizeResult {
 export interface CodexCompactionDetails {
 	version: 1;
 	source: "pi-codex-compact";
-	triggerPhase: TriggerPhase | "manual" | "overflow" | "async";
+	triggerPhase: CompactionTriggerPhase;
 	strategy: SummarizationStrategy;
 	windowNumber: number;
 	modelKey: string;
 	readFiles: string[];
 	modifiedFiles: string[];
 	retainedUserGoalCount: number;
+	retainedLastAssistantResponse?: boolean;
 	preTrimmedToolResults: number;
 	droppedOldestGroups: number;
 	cacheReadTokens: number;

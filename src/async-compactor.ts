@@ -17,6 +17,13 @@ import type {
 
 export type AsyncCompactorVisualState = "idle" | "running" | "ready";
 
+export interface DiscardedAsyncCompaction {
+	snapshot: AsyncCompactionSnapshot;
+	usage?: TokenUsage;
+	details: CodexCompactionDetails;
+	reason: string;
+}
+
 export interface AsyncCompactionRunArgs {
 	snapshot: AsyncCompactionSnapshot;
 	execute: (signal: AbortSignal) => Promise<{
@@ -26,6 +33,7 @@ export interface AsyncCompactionRunArgs {
 	}>;
 	now?: () => number;
 	onStateChange?: (state: AsyncCompactorVisualState) => void;
+	onDiscard?: (discarded: DiscardedAsyncCompaction) => void;
 }
 
 interface InFlightJob {
@@ -261,12 +269,14 @@ export class AsyncCompactor {
 	private generation: number;
 	private inFlight: InFlightJob | null;
 	private readyCandidate: AsyncCompactionCandidate | null;
+	private readyOnDiscard: ((discarded: DiscardedAsyncCompaction) => void) | undefined;
 	private lastOnStateChange: ((state: AsyncCompactorVisualState) => void) | undefined;
 
 	constructor() {
 		this.generation = 0;
 		this.inFlight = null;
 		this.readyCandidate = null;
+		this.readyOnDiscard = undefined;
 		this.lastOnStateChange = undefined;
 	}
 
@@ -295,10 +305,23 @@ export class AsyncCompactor {
 	takeReadyCandidate(): AsyncCompactionCandidate | null {
 		const candidate = this.readyCandidate;
 		this.readyCandidate = null;
+		this.readyOnDiscard = undefined;
 		if (candidate !== null && this.inFlight === null) {
 			this.lastOnStateChange?.("idle");
 		}
 		return candidate;
+	}
+
+	private notifyDiscard(
+		callback: ((discarded: DiscardedAsyncCompaction) => void) | undefined,
+		discarded: DiscardedAsyncCompaction,
+	): void {
+		if (!callback) return;
+		try {
+			callback(discarded);
+		} catch {
+			// Discard accounting must never interfere with compaction control flow.
+		}
 	}
 
 	start(args: AsyncCompactionRunArgs): boolean {
@@ -321,7 +344,18 @@ export class AsyncCompactor {
 			this.inFlight = null;
 			previousController.abort("superseded");
 		}
-		this.readyCandidate = null;
+		if (this.readyCandidate !== null) {
+			const superseded = this.readyCandidate;
+			const discardCb = this.readyOnDiscard;
+			this.readyCandidate = null;
+			this.readyOnDiscard = undefined;
+			this.notifyDiscard(discardCb, {
+				snapshot: superseded.snapshot,
+				usage: superseded.usage,
+				details: superseded.details,
+				reason: "superseded",
+			});
+		}
 
 		const runGeneration = ++this.generation;
 		const controller = new AbortController();
@@ -331,6 +365,15 @@ export class AsyncCompactor {
 			try {
 				const result = await args.execute(controller.signal);
 				if (controller.signal.aborted || this.generation !== runGeneration) {
+					this.notifyDiscard(args.onDiscard, {
+						snapshot: args.snapshot,
+						usage: result.usage,
+						details: result.details,
+						reason:
+							typeof controller.signal.reason === "string" && controller.signal.reason.length > 0
+								? controller.signal.reason
+								: "superseded",
+					});
 					return null;
 				}
 				const candidate: AsyncCompactionCandidate = {
@@ -344,6 +387,7 @@ export class AsyncCompactor {
 					this.inFlight = null;
 				}
 				this.readyCandidate = candidate;
+				this.readyOnDiscard = args.onDiscard;
 				args.onStateChange?.("ready");
 				return candidate;
 			} catch {
@@ -401,6 +445,8 @@ export class AsyncCompactor {
 
 	cancel(reason?: string): void {
 		const callback = this.inFlight?.onStateChange ?? this.lastOnStateChange;
+		const discardedCandidate = this.readyCandidate;
+		const discardCb = this.readyOnDiscard;
 		this.generation++;
 
 		if (this.inFlight !== null) {
@@ -409,6 +455,15 @@ export class AsyncCompactor {
 			controller.abort(reason);
 		}
 		this.readyCandidate = null;
+		this.readyOnDiscard = undefined;
+		if (discardedCandidate !== null) {
+			this.notifyDiscard(discardCb, {
+				snapshot: discardedCandidate.snapshot,
+				usage: discardedCandidate.usage,
+				details: discardedCandidate.details,
+				reason: reason ?? "cancelled",
+			});
+		}
 		callback?.("idle");
 		this.lastOnStateChange = undefined;
 	}

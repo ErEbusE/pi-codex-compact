@@ -548,4 +548,53 @@ describe("AsyncCompactor", () => {
 		const immediate = await compactor.waitForPending(1);
 		assert.equal(immediate?.formattedSummary, "eventually ready");
 	});
+
+	it("invokes onDiscard for cancelled or superseded completed summaries but not for taken ones", async () => {
+		const compactor = new AsyncCompactor();
+		const branch1 = [makeMessageEntry("e1", null, "user")];
+		const branch2 = [...branch1, makeMessageEntry("e2", "e1", "assistant")];
+		const discarded: Array<{ reason: string; totalTokens?: number }> = [];
+		const usage1 = { input: 100, output: 20, cacheRead: 0, cacheWrite: 0, totalTokens: 120 };
+		const usage2 = { input: 200, output: 30, cacheRead: 0, cacheWrite: 0, totalTokens: 230 };
+
+		// 1. Ready candidate cancelled -> triggers onDiscard
+		compactor.start({
+			snapshot: makeSnapshot(branch1, null),
+			execute: async () => ({ formattedSummary: "s1", usage: usage1, details: makeDetails() }),
+			onDiscard: (d) => discarded.push({ reason: d.reason, totalTokens: d.usage?.totalTokens }),
+		});
+		await compactor.waitForPending();
+		compactor.cancel("model_select");
+		assert.deepEqual(discarded, [{ reason: "model_select", totalTokens: 120 }]);
+
+		// 2. Ready candidate taken -> must NOT trigger onDiscard
+		compactor.start({
+			snapshot: makeSnapshot(branch1, null),
+			execute: async () => ({ formattedSummary: "s2", usage: usage2, details: makeDetails() }),
+			onDiscard: (d) => discarded.push({ reason: d.reason, totalTokens: d.usage?.totalTokens }),
+		});
+		await compactor.waitForPending();
+		assert.ok(compactor.takeReadyCandidate());
+		compactor.cancel("after_take");
+		assert.equal(discarded.length, 1);
+
+		// 3. In-flight job resolves after being superseded -> triggers onDiscard
+		const gate = deferred<{
+			formattedSummary: string;
+			usage?: typeof usage1;
+			details: CodexCompactionDetails;
+		}>();
+		compactor.start({
+			snapshot: makeSnapshot(branch1, null),
+			execute: async () => await gate.promise,
+			onDiscard: (d) => discarded.push({ reason: d.reason, totalTokens: d.usage?.totalTokens }),
+		});
+		compactor.start({
+			snapshot: makeSnapshot(branch2, null),
+			execute: async () => ({ formattedSummary: "s3", details: makeDetails() }),
+		});
+		gate.resolve({ formattedSummary: "late", usage: usage1, details: makeDetails() });
+		await new Promise((r) => setTimeout(r, 10));
+		assert.deepEqual(discarded.at(-1), { reason: "superseded", totalTokens: 120 });
+	});
 });

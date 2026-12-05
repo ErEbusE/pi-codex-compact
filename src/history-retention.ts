@@ -1,3 +1,5 @@
+import { homedir } from "node:os";
+import { isAbsolute, join, normalize, resolve } from "node:path";
 import { estimateActiveContextTokens, estimateMessagesTokens } from "./token-window.ts";
 import type {
 	AgentLikeMessage,
@@ -245,6 +247,76 @@ export function buildSimpleProjection(
 	return projected;
 }
 
+export interface ExtractFileOperationsOptions {
+	/** Working directory used to resolve relative paths to canonical absolute paths. */
+	cwd?: string;
+	/** Home directory override for `~` expansion (defaults to `os.homedir()`). */
+	homeDir?: string;
+}
+
+/**
+ * Normalize a tracked file path to a single canonical form so identical files
+ * referenced via repo-relative, cwd-relative, tilde, `@`-prefixed, or absolute
+ * paths never duplicate in `readFiles` / `modifiedFiles`.
+ *
+ * When `cwd` is provided, every path is resolved to a canonical absolute path.
+ * When `cwd` is omitted (e.g. isolated unit tests), paths are still cleaned of
+ * whitespace, leading `@`, `~` expansion, redundant separators, and leading `./`.
+ */
+export function normalizeTrackedFilePath(
+	rawPath: string,
+	options?: ExtractFileOperationsOptions,
+): string | null {
+	let cleaned = rawPath.trim();
+	if (cleaned.startsWith("@")) {
+		cleaned = cleaned.slice(1).trim();
+	}
+	if (cleaned.length === 0) {
+		return null;
+	}
+
+	const home = options?.homeDir ?? homedir();
+	if (cleaned === "~") {
+		cleaned = home;
+	} else if (cleaned.startsWith("~/") || cleaned.startsWith("~\\")) {
+		cleaned = join(home, cleaned.slice(2));
+	}
+
+	const cwd = options?.cwd?.trim();
+	if (cwd && cwd.length > 0) {
+		const expandedCwd =
+			cwd === "~"
+				? home
+				: cwd.startsWith("~/") || cwd.startsWith("~\\")
+					? join(home, cwd.slice(2))
+					: cwd;
+		return resolve(expandedCwd, cleaned);
+	}
+
+	if (isAbsolute(cleaned)) {
+		return resolve(cleaned);
+	}
+
+	const normalized = normalize(cleaned);
+	if (normalized === ".") {
+		return null;
+	}
+	return normalized.startsWith("./") || normalized.startsWith(".\\")
+		? normalized.slice(2)
+		: normalized;
+}
+
+function recordTrackedPath(
+	targetSet: Set<string>,
+	rawPath: string,
+	options?: ExtractFileOperationsOptions,
+): void {
+	const canonical = normalizeTrackedFilePath(rawPath, options);
+	if (canonical !== null) {
+		targetSet.add(canonical);
+	}
+}
+
 function extractToolPath(args: Record<string, unknown>): string | null {
 	const candidates = [args.path, args.file_path, args.filePath];
 	for (const candidate of candidates) {
@@ -256,6 +328,33 @@ function extractToolPath(args: Record<string, unknown>): string | null {
 		}
 	}
 	return null;
+}
+
+function recordToolFileOperation(
+	toolNameRaw: unknown,
+	argsRaw: unknown,
+	readSet: Set<string>,
+	modifiedSet: Set<string>,
+	options?: ExtractFileOperationsOptions,
+): void {
+	const toolName = typeof toolNameRaw === "string" ? toolNameRaw.trim().toLowerCase() : "";
+	const args = isRecord(argsRaw) ? argsRaw : null;
+	if (!toolName || !args) {
+		return;
+	}
+	if (toolName === "codemode" && typeof args.code === "string") {
+		extractCodemodeFileOperations(args.code, readSet, modifiedSet, options);
+		return;
+	}
+	const filePath = extractToolPath(args);
+	if (!filePath) {
+		return;
+	}
+	if (MODIFIED_TOOL_NAMES.has(toolName)) {
+		recordTrackedPath(modifiedSet, filePath, options);
+	} else if (READ_TOOL_NAMES.has(toolName)) {
+		recordTrackedPath(readSet, filePath, options);
+	}
 }
 
 const CODEMODE_TOOL_CALL_RE = /\btools\.([a-zA-Z_][a-zA-Z0-9_]*)\s*\(\s*\{/g;
@@ -299,6 +398,7 @@ function extractCodemodeFileOperations(
 	code: string,
 	readSet: Set<string>,
 	modifiedSet: Set<string>,
+	options?: ExtractFileOperationsOptions,
 ): void {
 	CODEMODE_TOOL_CALL_RE.lastIndex = 0;
 	let match: RegExpExecArray | null;
@@ -318,9 +418,9 @@ function extractCodemodeFileOperations(
 			continue;
 		}
 		if (MODIFIED_TOOL_NAMES.has(op)) {
-			modifiedSet.add(filePath);
+			recordTrackedPath(modifiedSet, filePath, options);
 		} else {
-			readSet.add(filePath);
+			recordTrackedPath(readSet, filePath, options);
 		}
 	}
 }
@@ -328,6 +428,7 @@ function extractCodemodeFileOperations(
 export function extractFileOperations(
 	compactedEntries: readonly ProjectedEntryLike[],
 	previousDetails?: unknown,
+	options?: ExtractFileOperationsOptions,
 ): TrackedFileOperations {
 	const readSet = new Set<string>();
 	const modifiedSet = new Set<string>();
@@ -335,15 +436,15 @@ export function extractFileOperations(
 	if (isRecord(previousDetails)) {
 		if (Array.isArray(previousDetails.readFiles)) {
 			for (const item of previousDetails.readFiles) {
-				if (typeof item === "string" && item.trim().length > 0) {
-					readSet.add(item.trim());
+				if (typeof item === "string") {
+					recordTrackedPath(readSet, item, options);
 				}
 			}
 		}
 		if (Array.isArray(previousDetails.modifiedFiles)) {
 			for (const item of previousDetails.modifiedFiles) {
-				if (typeof item === "string" && item.trim().length > 0) {
-					modifiedSet.add(item.trim());
+				if (typeof item === "string") {
+					recordTrackedPath(modifiedSet, item, options);
 				}
 			}
 		}
@@ -351,6 +452,18 @@ export function extractFileOperations(
 
 	for (const entry of compactedEntries) {
 		for (const message of entry.messages) {
+			if (message.role === "toolResult") {
+				// Pi records structured nested tool calls (e.g. from codemode scripts) on toolResult.
+				const nestedCalls = isRecord(message.nestedCalls) ? message.nestedCalls.calls : undefined;
+				if (Array.isArray(nestedCalls)) {
+					for (const call of nestedCalls) {
+						if (isRecord(call)) {
+							recordToolFileOperation(call.name, call.arguments, readSet, modifiedSet, options);
+						}
+					}
+				}
+				continue;
+			}
 			if (message.role !== "assistant" || !Array.isArray(message.content)) {
 				continue;
 			}
@@ -358,24 +471,7 @@ export function extractFileOperations(
 				if (!isRecord(part) || part.type !== "toolCall") {
 					continue;
 				}
-				const toolName = typeof part.name === "string" ? part.name.trim().toLowerCase() : "";
-				const args = isRecord(part.arguments) ? part.arguments : null;
-				if (!toolName || !args) {
-					continue;
-				}
-				if (toolName === "codemode" && typeof args.code === "string") {
-					extractCodemodeFileOperations(args.code, readSet, modifiedSet);
-					continue;
-				}
-				const filePath = extractToolPath(args);
-				if (!filePath) {
-					continue;
-				}
-				if (MODIFIED_TOOL_NAMES.has(toolName)) {
-					modifiedSet.add(filePath);
-				} else if (READ_TOOL_NAMES.has(toolName)) {
-					readSet.add(filePath);
-				}
+				recordToolFileOperation(part.name, part.arguments, readSet, modifiedSet, options);
 			}
 		}
 	}
@@ -702,6 +798,10 @@ export interface HybridRetentionOptions {
 	keepRecentTokensOverride?: number;
 	triggerPhase?: CompactionTriggerPhase;
 	targetContextWindow?: number;
+	/** Working directory used to canonicalize tracked file paths to absolute paths. */
+	cwd?: string;
+	/** Home directory override for `~` expansion in tracked file paths. */
+	homeDir?: string;
 }
 
 export function buildHybridRetentionPlan(
@@ -840,7 +940,10 @@ export function buildHybridRetentionPlan(
 		compactedEntries,
 		effectiveUserGoalsBudget,
 	);
-	const fileOps = extractFileOperations(compactedEntries, previousDetails);
+	const fileOps = extractFileOperations(compactedEntries, previousDetails, {
+		cwd: options?.cwd,
+		homeDir: options?.homeDir,
+	});
 	const tokensBefore = estimateActiveContextTokens(projectedEntries, branchEntries);
 
 	return {

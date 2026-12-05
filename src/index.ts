@@ -7,12 +7,15 @@
  */
 
 import { watch as watchFs, type FSWatcher } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
-import { AsyncCompactor, resolveAsyncInstall } from "./async-compactor.ts";
+import {
+	AsyncCompactor,
+	resolveAsyncInstall,
+	type DiscardedAsyncCompaction,
+} from "./async-compactor.ts";
 import {
 	DEFAULT_CODEX_COMPACT_CONFIG,
 	loadCodexCompactConfig,
+	resolveCodexCompactAgentDir,
 	resolveModelCompactConfig,
 	validateConfig,
 } from "./config.ts";
@@ -171,11 +174,56 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 		let lastPushedFooterColor: StatusBarColor | null = null;
 
 		function resolveAgentDir(): string {
-			if (deps?.agentDir) {
-				return deps.agentDir;
+			return resolveCodexCompactAgentDir({ agentDir: deps?.agentDir });
+		}
+
+		function resolveSessionCwd(ctx: any): string | undefined {
+			if (typeof ctx?.sessionManager?.getCwd === "function") {
+				const sessionCwd = ctx.sessionManager.getCwd();
+				if (typeof sessionCwd === "string" && sessionCwd.trim().length > 0) {
+					return sessionCwd;
+				}
 			}
-			const envAgentDir = process.env.PI_CODING_AGENT_DIR?.trim();
-			return envAgentDir ? envAgentDir : join(homedir(), ".pi", "agent");
+			return typeof ctx?.cwd === "string" && ctx.cwd.trim().length > 0 ? ctx.cwd : undefined;
+		}
+
+		function recordDiscardedAsyncUsage(discarded: DiscardedAsyncCompaction): void {
+			if (
+				typeof pi?.appendUsage !== "function" ||
+				!discarded.usage ||
+				discarded.reason === "session_start"
+			) {
+				return;
+			}
+			const modelKey = discarded.snapshot.modelKey;
+			const slashIdx = modelKey.indexOf("/");
+			if (slashIdx <= 0 || slashIdx === modelKey.length - 1) {
+				return;
+			}
+			const provider = modelKey.slice(0, slashIdx);
+			const model = modelKey.slice(slashIdx + 1);
+			const rawUsage = discarded.usage;
+			const normalizedUsage = {
+				...rawUsage,
+				cost: rawUsage.cost ?? {
+					input: 0,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					total: 0,
+				},
+			};
+			try {
+				pi.appendUsage({
+					kind: "codex_compact_async",
+					provider,
+					model,
+					usage: normalizedUsage,
+					note: `discarded (${discarded.reason})`,
+				});
+			} catch {
+				// Never let optional usage accounting fail teardown or compaction transitions.
+			}
 		}
 
 		function readNativeAutoCompactEnabled(): boolean | undefined {
@@ -549,6 +597,7 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 					...(keepRecentTokensOverride !== undefined ? { keepRecentTokensOverride } : {}),
 					triggerPhase: args.triggerPhase,
 					targetContextWindow: retentionModel.contextWindow,
+					cwd: resolveSessionCwd(args.ctx),
 				});
 
 			if (!plan) {
@@ -688,6 +737,7 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 			const plan = buildHybridRetentionPlan(projection, branchEntries, resolved, {
 				triggerPhase: "async",
 				targetContextWindow: currentModel.contextWindow,
+				cwd: resolveSessionCwd(ctx),
 			});
 			if (!plan) {
 				return false;
@@ -722,6 +772,7 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 				onStateChange: () => {
 					refreshStatus(ctx);
 				},
+				onDiscard: recordDiscardedAsyncUsage,
 				execute: async (signal: AbortSignal) => {
 					const result = await summarize({
 						model: currentModel,
@@ -773,6 +824,8 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 			const loaded = loadCodexCompactConfig({
 				cwd: ctx?.cwd,
 				agentDir: deps?.agentDir,
+				projectTrusted:
+					typeof ctx?.isProjectTrusted === "function" ? ctx.isProjectTrusted() : true,
 				override: deps?.configOverride,
 			});
 			rawConfig = loaded.config;

@@ -126,12 +126,17 @@ const UNAMBIGUOUS_OVERFLOW_PATTERNS: readonly RegExp[] = [
 	/context[\s_-]?limit/i,
 	/exceed(?:s|ed)?\s+(?:the\s+)?(?:available\s+)?context[\s_-]?size/i,
 	/prompt\s+(?:is\s+)?too\s+long/i,
+	/prompt\s+exceeds\s+max\s+length/i,
 	/input\s+(?:is\s+)?too\s+long/i,
 	/input\s+token(?:s|\s+count)?\s+exceed/i,
 	/(?<![a-z0-9_])request[\s_-]?too[\s_-]?large(?![a-z0-9_])/i,
+	/decoded\s+body\s+exceeds\s+\d+\s+bytes/i,
 	/max(?:imum)?[\s_-]?prompt[\s_-]?(?:tokens|length)/i,
 	/reduce\s+(?:the\s+length\s+of\s+(?:the\s+)?messages|your\s+prompt)/i,
 	/input\s+length\s+and\s+max_tokens\s+exceed/i,
+	/range\s+of\s+input\s+length\s+should\s+be/i,
+	/^(?:[\w -]+ API error \(413\):|413(?:\s|:|$))/i,
+	/^4(?:00|13)\s*(?:status code)?\s*\(no body\)/i,
 ];
 
 const GENERAL_OVERFLOW_PATTERNS: readonly RegExp[] = [
@@ -141,6 +146,16 @@ const GENERAL_OVERFLOW_PATTERNS: readonly RegExp[] = [
 	/max(?:imum)?\s+number\s+of\s+tokens/i,
 	/tokens?\s+exceed(?:s|ed)?\s+(?:the\s+)?(?:limit|max)/i,
 	/exceed(?:s|ed)?\b.*?\b(?:context|token)/i,
+];
+
+/**
+ * Non-overflow throttling / transient errors that must never be mistaken for
+ * context overflow (for example AWS Bedrock's "Throttling error: Too many
+ * tokens, please wait before trying again.", Pi 1.8.0 #12574).
+ */
+const NON_OVERFLOW_PATTERNS: readonly RegExp[] = [
+	/^(?:Throttling error|Service unavailable):/i,
+	/too\s+many\s+requests/i,
 ];
 
 const RATE_LIMIT_PATTERN =
@@ -526,6 +541,12 @@ export function isContextOverflowErrorMessage(errorMessage: string | undefined):
 	const normalized = errorMessage.trim();
 	if (normalized.length === 0) {
 		return false;
+	}
+
+	for (const pattern of NON_OVERFLOW_PATTERNS) {
+		if (pattern.test(normalized)) {
+			return false;
+		}
 	}
 
 	for (const pattern of UNAMBIGUOUS_OVERFLOW_PATTERNS) {

@@ -99,6 +99,7 @@ function createMockPiHarness(options: {
 	tools?: ToolLike[];
 	events?: MockEventBus;
 	nativeAutoCompact?: boolean;
+	projectTrusted?: boolean;
 	onStreamSimple?: (call: RecordedStreamCall) => Promise<AssistantLikeMessage>;
 } = {}) {
 	const tempDir = mkdtempSync(join(tmpdir(), "pi-codex-compact-int-"));
@@ -112,6 +113,7 @@ function createMockPiHarness(options: {
 		}
 	>();
 	const branchEntries: SessionEntryLike[] = [];
+	const appendedUsages: Array<any> = [];
 	const streamCalls: RecordedStreamCall[] = [];
 	const notifications: Array<{ message: string; level: string }> = [];
 	const statusByKey = new Map<string, string | undefined>();
@@ -243,6 +245,9 @@ function createMockPiHarness(options: {
 		isIdle() {
 			return idle;
 		},
+		isProjectTrusted() {
+			return options.projectTrusted ?? true;
+		},
 		getSystemPrompt() {
 			return options.systemPrompt ?? "You are Pi, a coding assistant.";
 		},
@@ -250,6 +255,9 @@ function createMockPiHarness(options: {
 			return undefined;
 		},
 		sessionManager: {
+			getCwd() {
+				return ctx.cwd;
+			},
 			getBranch() {
 				return [...branchEntries];
 			},
@@ -343,6 +351,9 @@ function createMockPiHarness(options: {
 		appendEntry(customType: string, data: unknown) {
 			appendCustomEntry(customType, data);
 		},
+		appendUsage(record: unknown) {
+			appendedUsages.push(record);
+		},
 		getActiveTools() {
 			return tools.map((t) => t.name);
 		},
@@ -371,6 +382,7 @@ function createMockPiHarness(options: {
 		tempDir,
 		commands,
 		branchEntries,
+		appendedUsages,
 		streamCalls,
 		notifications,
 		statusByKey,
@@ -583,19 +595,21 @@ describe("pi-codex-compact extension integration", () => {
 			assert.equal(call.context.systemPrompt, "You are Pi, a coding assistant.");
 			assert.equal(call.context.tools?.length, 2);
 
+			const expectedConfigPath = join(h.tempDir, "src/config.ts");
+			const expectedIndexPath = join(h.tempDir, "src/index.ts");
 			const summary: string = result.compaction.summary;
 			assert.match(summary, /<retained-user-goals>/);
 			assert.match(summary, /Please inspect src\/config\.ts and update src\/index\.ts/);
-			assert.match(summary, /<read-files>\nsrc\/config\.ts\n<\/read-files>/);
-			assert.match(summary, /<modified-files>\nsrc\/index\.ts\n<\/modified-files>/);
+			assert.ok(summary.includes(`<read-files>\n${expectedConfigPath}\n</read-files>`));
+			assert.ok(summary.includes(`<modified-files>\n${expectedIndexPath}\n</modified-files>`));
 			assert.equal(result.compaction.firstKeptEntryId, recentUser.id);
 
 			const details = result.compaction.details as CodexCompactionDetails;
 			assert.equal(details.source, "pi-codex-compact");
 			assert.equal(details.strategy, "same_prefix_cache_friendly");
 			assert.equal(details.triggerPhase, "manual");
-			assert.deepEqual(details.readFiles, ["src/config.ts"]);
-			assert.deepEqual(details.modifiedFiles, ["src/index.ts"]);
+			assert.deepEqual(details.readFiles, [expectedConfigPath]);
+			assert.deepEqual(details.modifiedFiles, [expectedIndexPath]);
 			assert.equal(details.retainedUserGoalCount, 1);
 		} finally {
 			h.cleanup();
@@ -1659,6 +1673,114 @@ describe("pi-codex-compact extension integration", () => {
 			const settledAfterSync = await h.emitAgentBeforeSettle();
 			assert.ok(settledAfterSync?.entries?.length === 2);
 			assert.equal(h.streamCalls.length, 1);
+		} finally {
+			h.cleanup();
+		}
+	});
+
+	it("canonicalizes multi-form modifiedFiles/readFiles to single absolute paths and records discarded async usage via pi.appendUsage", async () => {
+		const h = createMockPiHarness({
+			model: { provider: "openrouter", id: "anthropic/claude-sonnet-4-5", contextWindow: 100_000 },
+			configOverride: {
+				asyncEnabled: true,
+				asyncThresholdPercent: 70,
+				autoCompactPercent: 90,
+				hardWindowPercent: 95,
+				postTurnPercent: 0,
+				keepRecentTokens: 100,
+			},
+		});
+		try {
+			await h.emitSessionStart();
+
+			const absReadme = join(h.tempDir, "README.md");
+			h.appendMessage({ role: "user", content: "Update README " + "x".repeat(1200), timestamp: 1 });
+			h.appendMessage({
+				role: "assistant",
+				content: [
+					{ type: "toolCall", id: "t1", name: "read", arguments: { path: "README.md" } },
+					{ type: "toolCall", id: "t2", name: "edit", arguments: { path: "./README.md" } },
+					{ type: "toolCall", id: "t3", name: "edit", arguments: { path: absReadme } },
+				],
+				stopReason: "toolUse",
+				usage: makeUsage(75_000, 300),
+				timestamp: 2,
+			});
+			h.appendMessage({
+				role: "toolResult",
+				toolCallId: "t1",
+				toolName: "read",
+				content: [{ type: "text", text: "readme contents ".repeat(60) }],
+				timestamp: 3,
+			});
+			h.appendMessage({
+				role: "toolResult",
+				toolCallId: "t2",
+				toolName: "edit",
+				content: [{ type: "text", text: "edited ok ".repeat(60) }],
+				timestamp: 4,
+			});
+			h.appendMessage({
+				role: "toolResult",
+				toolCallId: "t3",
+				toolName: "edit",
+				content: [{ type: "text", text: "edited ok ".repeat(60) }],
+				timestamp: 5,
+			});
+			h.appendMessage({
+				role: "user",
+				content: "Thanks, next step.",
+				timestamp: 6,
+			});
+			const recentMsg: AssistantLikeMessage = {
+				role: "assistant",
+				content: [{ type: "text", text: "Done updating README." }],
+				stopReason: "stop",
+				usage: makeUsage(76_000, 200),
+				timestamp: 7,
+			};
+			h.appendMessage(recentMsg);
+
+			// Trigger background async compaction at 76% (>= 70%)
+			await h.emitTurnEnd({ message: recentMsg, canContinue: false });
+			// Wait for background summary to complete
+			const deadline = Date.now() + 2_000;
+			while (
+				!String(h.statusByKey.get(STATUS_KEY) ?? "").includes("✓") &&
+				Date.now() < deadline
+			) {
+				await new Promise((r) => setTimeout(r, 15));
+			}
+			assert.ok(String(h.statusByKey.get(STATUS_KEY) ?? "").includes("✓"));
+			assert.equal(h.appendedUsages.length, 0);
+
+			// Switching model discards the completed async candidate -> records usage via pi.appendUsage()
+			const nextModel: ModelLike = { provider: "openai", id: "gpt-5", contextWindow: 100_000 };
+			await h.emitModelSelect(nextModel);
+
+			assert.equal(h.appendedUsages.length, 1);
+			assert.equal(h.appendedUsages[0].kind, "codex_compact_async");
+			assert.equal(h.appendedUsages[0].provider, "openrouter");
+			assert.equal(h.appendedUsages[0].model, "anthropic/claude-sonnet-4-5");
+			assert.equal(h.appendedUsages[0].note, "discarded (model_select)");
+			assert.equal(h.appendedUsages[0].usage.totalTokens, 3000);
+			assert.deepEqual(h.appendedUsages[0].usage.cost, {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				total: 0,
+			});
+
+			// Now run manual compaction and verify deduplicated canonical absolute path
+			const compactRes = await h.emitSessionBeforeCompact({ reason: "manual" });
+			const details = compactRes?.compaction?.details as CodexCompactionDetails;
+			assert.deepEqual(details.modifiedFiles, [absReadme]);
+			assert.deepEqual(details.readFiles, []);
+			assert.ok(
+				compactRes.compaction.summary.includes(`<modified-files>\n${absReadme}\n</modified-files>`),
+			);
+			assert.ok(!compactRes.compaction.summary.includes("<read-files>"));
 		} finally {
 			h.cleanup();
 		}

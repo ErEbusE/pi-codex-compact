@@ -541,6 +541,38 @@ function readEnvNumber(
 	return value;
 }
 
+function expandTildeDir(dirPath: string, homeDir?: string): string {
+	const trimmed = dirPath.trim();
+	const home = homeDir ?? homedir();
+	if (trimmed === "~") return home;
+	if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
+		return join(home, trimmed.slice(2));
+	}
+	return trimmed;
+}
+
+/**
+ * Resolve the Pi agent directory, respecting explicit overrides,
+ * `PI_CODING_AGENT_DIR` (also set by Pi's `--agent-dir`), and leading `~`.
+ */
+export function resolveCodexCompactAgentDir(
+	options: {
+		agentDir?: string;
+		env?: Record<string, string | undefined>;
+		homeDir?: string;
+	} = {},
+): string {
+	const env = options.env ?? process.env;
+	if (options.agentDir && options.agentDir.trim().length > 0) {
+		return expandTildeDir(options.agentDir, options.homeDir);
+	}
+	const envAgentDir = env.PI_CODING_AGENT_DIR?.trim();
+	if (envAgentDir && envAgentDir.length > 0) {
+		return expandTildeDir(envAgentDir, options.homeDir);
+	}
+	return join(options.homeDir ?? homedir(), ".pi", "agent");
+}
+
 /**
  * Load config from the global file, project file, environment variables, and
  * an optional programmatic override (in that order).
@@ -549,6 +581,8 @@ export function loadCodexCompactConfig(
 	options: {
 		cwd?: string;
 		agentDir?: string;
+		homeDir?: string;
+		projectTrusted?: boolean;
 		env?: Record<string, string | undefined>;
 		override?: Partial<CodexCompactConfig>;
 	} = {},
@@ -557,9 +591,11 @@ export function loadCodexCompactConfig(
 	const sources: string[] = [];
 	const env = options.env ?? process.env;
 
-	const envAgentDir = env.PI_CODING_AGENT_DIR?.trim();
-	const agentDir =
-		options.agentDir ?? (envAgentDir ? envAgentDir : join(homedir(), ".pi", "agent"));
+	const agentDir = resolveCodexCompactAgentDir({
+		agentDir: options.agentDir,
+		env,
+		homeDir: options.homeDir,
+	});
 
 	let merged: ConfigRecord = {};
 
@@ -570,7 +606,7 @@ export function loadCodexCompactConfig(
 		sources.push(globalPath);
 	}
 
-	if (options.cwd) {
+	if (options.cwd && options.projectTrusted !== false) {
 		const projectPath = join(options.cwd, ".pi", "codex-compact.json");
 		const projectLayer = readConfigFile(projectPath, warnings);
 		if (projectLayer !== undefined) {

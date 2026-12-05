@@ -156,6 +156,11 @@ describe("isContextOverflowErrorMessage", () => {
 			"Please reduce the length of the messages and try again.",
 			"Model token limit exceeded for prompt",
 			"Message exceeds the maximum allowed length",
+			'400: {"message":"Upstream request failed: [invalid_request_error] decoded body exceeds 50331648 bytes (request_id: abc)"}',
+			"Prompt exceeds max length",
+			"Range of input length should be [1, 128000]",
+			'github-copilot API error (413): {"message":"failed to parse request","code":""}',
+			"413 status code (no body)",
 		];
 
 		for (const msg of overflowMessages) {
@@ -173,6 +178,9 @@ describe("isContextOverflowErrorMessage", () => {
 			"Connection reset by peer",
 			"Rate limit exceeded: too many requests per minute (RPM)",
 			"Rate limit reached on tokens per minute (TPM): exceeds the maximum allowed",
+			"Throttling error: Too many tokens, please wait before trying again.",
+			"Service unavailable: Too many tokens",
+			"Too many requests, please slow down",
 			"HTTP 503 Service Unavailable",
 			"plugin_request_too_large",
 			"my_request_too_large_error",

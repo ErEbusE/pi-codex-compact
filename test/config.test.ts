@@ -7,6 +7,7 @@ import { join } from "node:path";
 import {
 	DEFAULT_CODEX_COMPACT_CONFIG,
 	loadCodexCompactConfig,
+	resolveCodexCompactAgentDir,
 	resolveModelCompactConfig,
 	validateConfig,
 } from "../src/config.ts";
@@ -914,4 +915,36 @@ test("formatCommandHelp lists usage and streamlined subcommands", () => {
 	for (const subcommand of ["auto [on|off]", "status", "reset-window", "help"]) {
 		assert.ok(help.includes(subcommand), `expected help to mention ${subcommand}`);
 	}
+});
+
+test("resolveCodexCompactAgentDir expands tilde and loadCodexCompactConfig honors projectTrusted", () => {
+	withTempDir((root) => {
+		assert.equal(
+			resolveCodexCompactAgentDir({ agentDir: "~/pi-profile", homeDir: root }),
+			join(root, "pi-profile"),
+		);
+		assert.equal(
+			resolveCodexCompactAgentDir({ env: { PI_CODING_AGENT_DIR: "~/env-profile" }, homeDir: root }),
+			join(root, "env-profile"),
+		);
+
+		const agentDir = join(root, "agent");
+		const projectDir = join(root, "project");
+		mkdirSync(agentDir, { recursive: true });
+		mkdirSync(join(projectDir, ".pi"), { recursive: true });
+		writeFileSync(
+			join(projectDir, ".pi", "codex-compact.json"),
+			JSON.stringify({ autoCompactPercent: 55 }),
+			"utf8",
+		);
+
+		const untrusted = loadCodexCompactConfig({
+			cwd: projectDir,
+			agentDir,
+			projectTrusted: false,
+			env: {},
+		});
+		assert.equal(untrusted.config.autoCompactPercent, DEFAULT_CODEX_COMPACT_CONFIG.autoCompactPercent);
+		assert.deepEqual(untrusted.sources, []);
+	});
 });

@@ -15,6 +15,7 @@ import {
 	extractRetainedUserGoals,
 	formatCompactionSummary,
 	isValidCutPointMessage,
+	normalizeTrackedFilePath,
 	stripStandaloneBlockTag,
 } from "../src/history-retention.ts";
 import type {
@@ -804,4 +805,93 @@ test("formatCompactionSummary escapes nested tags, marks max_tokens truncation, 
 		stripStandaloneBlockTag("Prose with unclosed\n<last-assistant-response>\nkept text", "last-assistant-response"),
 		"Prose with unclosed\n<last-assistant-response>\nkept text",
 	);
+});
+
+test("extractFileOperations normalizes relative, @-prefixed, tilde, absolute, previousDetails, and nestedCalls paths to canonical absolute paths", () => {
+	const homeDir = "/data/data/com.termux/files/home";
+	const repoCwd = `${homeDir}/vibe-coding/magpie-autorecover`;
+	const expectedReadme = `${repoCwd}/README.md`;
+	const expectedIndex = `${repoCwd}/src/index.ts`;
+	const expectedConfig = `${repoCwd}/src/config.ts`;
+
+	assert.equal(normalizeTrackedFilePath("@./README.md", { cwd: repoCwd, homeDir }), expectedReadme);
+	assert.equal(
+		normalizeTrackedFilePath("~/vibe-coding/magpie-autorecover/README.md", { cwd: repoCwd, homeDir }),
+		expectedReadme,
+	);
+
+	// Round 1: same file referenced via multiple spellings + previousDetails + nestedCalls
+	const round1Entries: ProjectedEntryLike[] = [
+		{
+			sourceEntry: makeEntry("a1", "message"),
+			messages: [
+				{
+					role: "assistant",
+					timestamp: 1,
+					content: [
+						{ type: "toolCall", id: "1", name: "read", arguments: { path: "README.md" } },
+						{ type: "toolCall", id: "2", name: "edit", arguments: { path: expectedReadme } },
+						{ type: "toolCall", id: "3", name: "edit", arguments: { path: "./README.md" } },
+						{
+							type: "toolCall",
+							id: "4",
+							name: "write",
+							arguments: { path: "~/vibe-coding/magpie-autorecover/README.md" },
+						},
+						{ type: "toolCall", id: "5", name: "read", arguments: { path: "@src/config.ts" } },
+					],
+				},
+				{
+					role: "toolResult",
+					toolCallId: "cm1",
+					toolName: "codemode",
+					content: [{ type: "text", text: "ok" }],
+					nestedCalls: {
+						calls: [
+							{ name: "read", arguments: { path: "src/index.ts" } },
+							{ name: "edit", arguments: { path: expectedIndex } },
+						],
+					},
+					timestamp: 2,
+				},
+			],
+		},
+	];
+
+	const round1Ops = extractFileOperations(
+		round1Entries,
+		{
+			readFiles: ["README.md", "src/index.ts"],
+			modifiedFiles: ["./README.md"],
+		},
+		{ cwd: repoCwd, homeDir },
+	);
+
+	assert.deepEqual(round1Ops.modifiedFiles, [expectedReadme, expectedIndex]);
+	assert.deepEqual(round1Ops.readFiles, [expectedConfig]);
+
+	// Round 2: session resumed in homeDir (`~`), same file edited via cwd-prefixed relative path
+	const round2Entries: ProjectedEntryLike[] = [
+		{
+			sourceEntry: makeEntry("a2", "message"),
+			messages: [
+				{
+					role: "assistant",
+					timestamp: 3,
+					content: [
+						{
+							type: "toolCall",
+							id: "6",
+							name: "edit",
+							arguments: { path: "vibe-coding/magpie-autorecover/README.md" },
+						},
+					],
+				},
+			],
+		},
+	];
+
+	const round2Ops = extractFileOperations(round2Entries, round1Ops, { cwd: homeDir, homeDir });
+	assert.deepEqual(round2Ops.modifiedFiles, [expectedReadme, expectedIndex]);
+	assert.deepEqual(round2Ops.readFiles, [expectedConfig]);
 });

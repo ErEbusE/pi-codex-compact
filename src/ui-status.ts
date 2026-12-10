@@ -235,6 +235,9 @@ export function formatDetailedStatusReport(input: {
 			config.cacheFriendlyPrefix ? "on" : "off"
 		} · serialized fallback: ${config.fallbackToSerializedTranscript ? "on" : "off"}`,
 		`Model overrides: ${modelOverrideCount} configured · current model: ${overrideStatus}`,
+		...(rawConfig.fileTools.length > 0
+			? [`Custom file tools: ${rawConfig.fileTools.length} configured`]
+			: []),
 		`Pending downshift: ${pendingDownshiftFrom ? pendingDownshiftFrom : "none"}`,
 		`Config sources: ${configSources && configSources.length > 0 ? configSources.join(", ") : "defaults"}`,
 	];

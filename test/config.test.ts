@@ -93,6 +93,7 @@ test("DEFAULT_CODEX_COMPACT_CONFIG matches the documented contract", () => {
 		fallbackToSerializedTranscript: true,
 		summaryOutputReserveTokens: 8_192,
 		showStatus: true,
+		fileTools: [],
 		modelOverrides: {},
 	});
 });
@@ -946,5 +947,77 @@ test("resolveCodexCompactAgentDir expands tilde and loadCodexCompactConfig honor
 		});
 		assert.equal(untrusted.config.autoCompactPercent, DEFAULT_CODEX_COMPACT_CONFIG.autoCompactPercent);
 		assert.deepEqual(untrusted.sources, []);
+	});
+});
+
+test("validateConfig and loadCodexCompactConfig validate, deduplicate, merge, and trust-gate opt-in fileTools", () => {
+	const { config, warnings } = validateConfig({
+		fileTools: [
+			{ name: "mcp__filesystem__read_file", operation: "read", pathArgument: "path" },
+			{ name: "mcp__filesystem__write_file", operation: "modify", pathArgument: "path", baseDir: "/work/app" },
+			{ name: "mcp__filesystem__*", operation: "read", pathArgument: "path" },
+			{ name: "bad_op", operation: "delete", pathArgument: "path" },
+			{ name: "bad_base", operation: "read", pathArgument: "path", baseDir: "   " },
+			{ name: "mcp__filesystem__read_file", operation: "read", pathArgument: "paths" },
+		],
+	});
+
+	assert.deepEqual(config.fileTools, [
+		{ name: "mcp__filesystem__write_file", operation: "modify", pathArgument: "path", baseDir: "/work/app" },
+		{ name: "mcp__filesystem__read_file", operation: "read", pathArgument: "paths" },
+	]);
+	assert.equal(warnings.length, 3);
+	assert.ok(warnings.some((w) => w.includes("wildcards are not supported")));
+	assert.ok(warnings.some((w) => w.includes("operation")));
+	assert.ok(warnings.some((w) => w.includes("baseDir")));
+
+	withTempDir((root) => {
+		const agentDir = join(root, "agent");
+		const projectDir = join(root, "project");
+		mkdirSync(agentDir, { recursive: true });
+		mkdirSync(join(projectDir, ".pi"), { recursive: true });
+		writeFileSync(
+			join(agentDir, "codex-compact.json"),
+			JSON.stringify({
+				fileTools: [
+					{ name: "mcp__fs__read", operation: "read", pathArgument: "path" },
+					{ name: "mcp__fs__write", operation: "modify", pathArgument: "path" },
+				],
+			}),
+			"utf8",
+		);
+		writeFileSync(
+			join(projectDir, ".pi", "codex-compact.json"),
+			JSON.stringify({
+				fileTools: [
+					{ name: "mcp__fs__read", operation: "read", pathArgument: "paths" },
+					{ name: "mcp__fs__edit", operation: "modify", pathArgument: "file_path" },
+				],
+			}),
+			"utf8",
+		);
+
+		const trusted = loadCodexCompactConfig({
+			cwd: projectDir,
+			agentDir,
+			projectTrusted: true,
+			env: {},
+		});
+		assert.deepEqual(trusted.config.fileTools, [
+			{ name: "mcp__fs__read", operation: "read", pathArgument: "paths" },
+			{ name: "mcp__fs__write", operation: "modify", pathArgument: "path" },
+			{ name: "mcp__fs__edit", operation: "modify", pathArgument: "file_path" },
+		]);
+
+		const untrusted = loadCodexCompactConfig({
+			cwd: projectDir,
+			agentDir,
+			projectTrusted: false,
+			env: {},
+		});
+		assert.deepEqual(untrusted.config.fileTools, [
+			{ name: "mcp__fs__read", operation: "read", pathArgument: "path" },
+			{ name: "mcp__fs__write", operation: "modify", pathArgument: "path" },
+		]);
 	});
 });

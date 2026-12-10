@@ -1,5 +1,6 @@
 import { homedir } from "node:os";
-import { isAbsolute, join, normalize, resolve } from "node:path";
+import { isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 import { estimateActiveContextTokens, estimateMessagesTokens } from "./token-window.ts";
 import type {
 	AgentLikeMessage,
@@ -10,18 +11,25 @@ import type {
 	ContentPart,
 	CustomLikeMessage,
 	HybridRetentionPlan,
+	ObservedFileOperation,
 	ProjectedEntryLike,
 	ResolvedModelCompactConfig,
 	RetainedAssistantResponse,
 	RetainedUserGoal,
 	SessionEntryLike,
 	TrackedFileOperations,
+	TrackedFileToolConfig,
 } from "./types.ts";
 
 export const RETAINED_USER_GOALS_OPEN = "<retained-user-goals>";
 export const RETAINED_USER_GOALS_CLOSE = "</retained-user-goals>";
 export const LAST_ASSISTANT_RESPONSE_OPEN = "<last-assistant-response>";
 export const LAST_ASSISTANT_RESPONSE_CLOSE = "</last-assistant-response>";
+export const FILE_PATHS_BASE_NOTE_PREFIX = "Relative paths below are relative to ";
+
+const UNICODE_SPACES_RE = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
+const URI_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
+const WINDOWS_DRIVE_RE = /^[a-zA-Z]:[\\/]/;
 
 const TRUNCATION_SUFFIX = "\n...[truncated]";
 const MIN_TRUNCATION_BUDGET_TOKENS = 32;
@@ -252,44 +260,62 @@ export interface ExtractFileOperationsOptions {
 	cwd?: string;
 	/** Home directory override for `~` expansion (defaults to `os.homedir()`). */
 	homeDir?: string;
+	/** Opt-in custom/local MCP file tools matched by exact tool name. */
+	fileTools?: readonly TrackedFileToolConfig[];
+	/** Runtime-observed succeeded nested file ops keyed by parent/root codemode toolCallId. */
+	observedNestedOps?: ReadonlyMap<string, readonly ObservedFileOperation[]>;
+}
+
+function expandTildePath(input: string, home: string): string {
+	if (input === "~") {
+		return home;
+	}
+	if (input.startsWith("~/") || input.startsWith("~\\")) {
+		return join(home, input.slice(2));
+	}
+	return input;
 }
 
 /**
- * Normalize a tracked file path to a single canonical form so identical files
- * referenced via repo-relative, cwd-relative, tilde, `@`-prefixed, or absolute
- * paths never duplicate in `readFiles` / `modifiedFiles`.
+ * Normalize a tracked local file path to a single canonical lexical form so
+ * identical files referenced via cwd-relative, tilde, `@`-prefixed, `file://`,
+ * or absolute paths never duplicate in `readFiles` / `modifiedFiles`.
  *
- * When `cwd` is provided, every path is resolved to a canonical absolute path.
- * When `cwd` is omitted (e.g. isolated unit tests), paths are still cleaned of
- * whitespace, leading `@`, `~` expansion, redundant separators, and leading `./`.
+ * Rejects non-local URI schemes (e.g. `https://`, `s3://`, `git://`, `obsidian://`).
+ * Preserves legal filenames with leading/trailing spaces (matching Pi's `utils/paths.ts`).
  */
 export function normalizeTrackedFilePath(
 	rawPath: string,
-	options?: ExtractFileOperationsOptions,
+	options?: Pick<ExtractFileOperationsOptions, "cwd" | "homeDir">,
 ): string | null {
-	let cleaned = rawPath.trim();
-	if (cleaned.startsWith("@")) {
-		cleaned = cleaned.slice(1).trim();
+	if (typeof rawPath !== "string" || rawPath.trim().length === 0) {
+		return null;
 	}
-	if (cleaned.length === 0) {
+
+	let cleaned = rawPath.replace(UNICODE_SPACES_RE, " ");
+	if (cleaned.startsWith("@")) {
+		cleaned = cleaned.slice(1);
+	}
+	if (cleaned.length === 0 || cleaned.trim().length === 0) {
+		return null;
+	}
+
+	if (/^file:\/\//i.test(cleaned)) {
+		try {
+			cleaned = fileURLToPath(cleaned);
+		} catch {
+			return null;
+		}
+	} else if (URI_SCHEME_RE.test(cleaned) && !WINDOWS_DRIVE_RE.test(cleaned)) {
 		return null;
 	}
 
 	const home = options?.homeDir ?? homedir();
-	if (cleaned === "~") {
-		cleaned = home;
-	} else if (cleaned.startsWith("~/") || cleaned.startsWith("~\\")) {
-		cleaned = join(home, cleaned.slice(2));
-	}
+	cleaned = expandTildePath(cleaned, home);
 
 	const cwd = options?.cwd?.trim();
 	if (cwd && cwd.length > 0) {
-		const expandedCwd =
-			cwd === "~"
-				? home
-				: cwd.startsWith("~/") || cwd.startsWith("~\\")
-					? join(home, cwd.slice(2))
-					: cwd;
+		const expandedCwd = expandTildePath(cwd, home);
 		return resolve(expandedCwd, cleaned);
 	}
 
@@ -309,7 +335,7 @@ export function normalizeTrackedFilePath(
 function recordTrackedPath(
 	targetSet: Set<string>,
 	rawPath: string,
-	options?: ExtractFileOperationsOptions,
+	options?: Pick<ExtractFileOperationsOptions, "cwd" | "homeDir">,
 ): void {
 	const canonical = normalizeTrackedFilePath(rawPath, options);
 	if (canonical !== null) {
@@ -320,108 +346,100 @@ function recordTrackedPath(
 function extractToolPath(args: Record<string, unknown>): string | null {
 	const candidates = [args.path, args.file_path, args.filePath];
 	for (const candidate of candidates) {
-		if (typeof candidate === "string") {
-			const trimmed = candidate.trim();
-			if (trimmed.length > 0) {
-				return trimmed;
-			}
+		if (typeof candidate === "string" && candidate.trim().length > 0) {
+			return candidate;
 		}
 	}
 	return null;
 }
 
-function recordToolFileOperation(
+function buildCustomFileToolsMap(
+	fileTools?: readonly TrackedFileToolConfig[],
+): Map<string, TrackedFileToolConfig> | undefined {
+	if (!fileTools || fileTools.length === 0) {
+		return undefined;
+	}
+	const map = new Map<string, TrackedFileToolConfig>();
+	for (const tool of fileTools) {
+		if (tool && typeof tool.name === "string" && tool.name.length > 0) {
+			map.set(tool.name, tool);
+		}
+	}
+	return map.size > 0 ? map : undefined;
+}
+
+/**
+ * Extract canonicalized local file operations from a single tool invocation.
+ *
+ * Shared by both persisted transcript extraction and runtime nested-call
+ * observation so built-in and opt-in `fileTools` matching have a single source
+ * of truth.
+ */
+export function extractFileOpsFromToolInvocation(
 	toolNameRaw: unknown,
 	argsRaw: unknown,
-	readSet: Set<string>,
-	modifiedSet: Set<string>,
-	options?: ExtractFileOperationsOptions,
-): void {
-	const toolName = typeof toolNameRaw === "string" ? toolNameRaw.trim().toLowerCase() : "";
+	options?: Pick<ExtractFileOperationsOptions, "cwd" | "homeDir" | "fileTools">,
+	customToolsMap?: ReadonlyMap<string, TrackedFileToolConfig>,
+): ObservedFileOperation[] {
+	if (typeof toolNameRaw !== "string" || toolNameRaw.trim().length === 0) {
+		return [];
+	}
 	const args = isRecord(argsRaw) ? argsRaw : null;
-	if (!toolName || !args) {
-		return;
+	if (!args) {
+		return [];
 	}
-	if (toolName === "codemode" && typeof args.code === "string") {
-		extractCodemodeFileOperations(args.code, readSet, modifiedSet, options);
-		return;
+
+	const customMap = customToolsMap ?? buildCustomFileToolsMap(options?.fileTools);
+	const customSpec = customMap?.get(toolNameRaw) ?? customMap?.get(toolNameRaw.trim());
+	if (customSpec) {
+		const rawVal = args[customSpec.pathArgument];
+		const rawPaths: string[] =
+			typeof rawVal === "string"
+				? [rawVal]
+				: Array.isArray(rawVal)
+					? rawVal.filter((item): item is string => typeof item === "string")
+					: [];
+		const pathOptions = {
+			cwd: customSpec.baseDir ?? options?.cwd,
+			homeDir: options?.homeDir,
+		};
+		const ops: ObservedFileOperation[] = [];
+		for (const rawPath of rawPaths) {
+			const canonical = normalizeTrackedFilePath(rawPath, pathOptions);
+			if (canonical !== null) {
+				ops.push({ operation: customSpec.operation, path: canonical });
+			}
+		}
+		return ops;
 	}
+
+	const toolName = toolNameRaw.trim().toLowerCase();
+	const isModify = MODIFIED_TOOL_NAMES.has(toolName);
+	const isRead = !isModify && READ_TOOL_NAMES.has(toolName);
+	if (!isModify && !isRead) {
+		return [];
+	}
+
 	const filePath = extractToolPath(args);
 	if (!filePath) {
-		return;
+		return [];
 	}
-	if (MODIFIED_TOOL_NAMES.has(toolName)) {
-		recordTrackedPath(modifiedSet, filePath, options);
-	} else if (READ_TOOL_NAMES.has(toolName)) {
-		recordTrackedPath(readSet, filePath, options);
+	const canonical = normalizeTrackedFilePath(filePath, options);
+	if (canonical === null) {
+		return [];
 	}
+	return [{ operation: isModify ? "modify" : "read", path: canonical }];
 }
 
-const CODEMODE_TOOL_CALL_RE = /\btools\.([a-zA-Z_][a-zA-Z0-9_]*)\s*\(\s*\{/g;
-const CODEMODE_PATH_PROP_RE =
-	/\b(?:path|file_path|filePath)\s*:\s*(?:"([^"\\\r\n]+)"|'([^'\\\r\n]+)'|`([^`\\$\r\n]+)`)/;
-
-function extractBalancedObjectSlice(source: string, openBraceIdx: number): string | null {
-	let depth = 0;
-	let quote: string | null = null;
-	let escaped = false;
-
-	for (let i = openBraceIdx; i < source.length; i++) {
-		const ch = source[i];
-		if (quote !== null) {
-			if (escaped) {
-				escaped = false;
-			} else if (ch === "\\") {
-				escaped = true;
-			} else if (ch === quote) {
-				quote = null;
-			}
-			continue;
-		}
-		if (ch === "\"" || ch === "'" || ch === "`") {
-			quote = ch;
-			continue;
-		}
-		if (ch === "{") {
-			depth++;
-		} else if (ch === "}") {
-			depth--;
-			if (depth === 0) {
-				return source.slice(openBraceIdx + 1, i);
-			}
-		}
-	}
-	return null;
-}
-
-function extractCodemodeFileOperations(
-	code: string,
+function addObservedOp(
+	op: ObservedFileOperation,
 	readSet: Set<string>,
 	modifiedSet: Set<string>,
-	options?: ExtractFileOperationsOptions,
 ): void {
-	CODEMODE_TOOL_CALL_RE.lastIndex = 0;
-	let match: RegExpExecArray | null;
-	while ((match = CODEMODE_TOOL_CALL_RE.exec(code)) !== null) {
-		const op = match[1].toLowerCase();
-		if (!MODIFIED_TOOL_NAMES.has(op) && !READ_TOOL_NAMES.has(op)) {
-			continue;
-		}
-		const openBraceIdx = match.index + match[0].length - 1;
-		const body = extractBalancedObjectSlice(code, openBraceIdx);
-		if (!body) {
-			continue;
-		}
-		const pathMatch = CODEMODE_PATH_PROP_RE.exec(body);
-		const filePath = (pathMatch?.[1] ?? pathMatch?.[2] ?? pathMatch?.[3] ?? "").trim();
-		if (filePath.length === 0) {
-			continue;
-		}
-		if (MODIFIED_TOOL_NAMES.has(op)) {
-			recordTrackedPath(modifiedSet, filePath, options);
-		} else {
-			recordTrackedPath(readSet, filePath, options);
-		}
+	if (op.operation === "modify") {
+		modifiedSet.add(op.path);
+	} else {
+		readSet.add(op.path);
 	}
 }
 
@@ -432,6 +450,7 @@ export function extractFileOperations(
 ): TrackedFileOperations {
 	const readSet = new Set<string>();
 	const modifiedSet = new Set<string>();
+	const customToolsMap = buildCustomFileToolsMap(options?.fileTools);
 
 	if (isRecord(previousDetails)) {
 		if (Array.isArray(previousDetails.readFiles)) {
@@ -450,16 +469,62 @@ export function extractFileOperations(
 		}
 	}
 
+	// Pass 1: collect failed direct toolCall IDs so failed reads/writes are never reported as succeeded.
+	const failedToolCallIds = new Set<string>();
+	for (const entry of compactedEntries) {
+		for (const message of entry.messages) {
+			if (
+				message.role === "toolResult" &&
+				message.isError === true &&
+				typeof message.toolCallId === "string" &&
+				message.toolCallId.length > 0
+			) {
+				failedToolCallIds.add(message.toolCallId);
+			}
+		}
+	}
+
+	// Pass 2: collect succeeded direct tool calls, persisted nestedCalls, and runtime-observed nested ops.
 	for (const entry of compactedEntries) {
 		for (const message of entry.messages) {
 			if (message.role === "toolResult") {
-				// Pi records structured nested tool calls (e.g. from codemode scripts) on toolResult.
+				const recordedNestedCallIds = new Set<string>();
 				const nestedCalls = isRecord(message.nestedCalls) ? message.nestedCalls.calls : undefined;
 				if (Array.isArray(nestedCalls)) {
 					for (const call of nestedCalls) {
-						if (isRecord(call)) {
-							recordToolFileOperation(call.name, call.arguments, readSet, modifiedSet, options);
+						if (!isRecord(call)) continue;
+						// Exclude error / cancelled / unfinished nested calls; allow omitted status in legacy records.
+						if (call.status !== undefined && call.status !== "ok") {
+							continue;
 						}
+						if (!isRecord(call.arguments)) {
+							continue;
+						}
+						if (typeof call.id === "string" && call.id.length > 0) {
+							recordedNestedCallIds.add(call.id);
+						}
+						const ops = extractFileOpsFromToolInvocation(
+							call.name,
+							call.arguments,
+							options,
+							customToolsMap,
+						);
+						for (const op of ops) {
+							addObservedOp(op, readSet, modifiedSet);
+						}
+					}
+				}
+
+				const observedOps =
+					typeof message.toolCallId === "string"
+						? options?.observedNestedOps?.get(message.toolCallId)
+						: undefined;
+				if (observedOps && observedOps.length > 0) {
+					for (const op of observedOps) {
+						if (op.callId && recordedNestedCallIds.has(op.callId)) {
+							continue;
+						}
+						addObservedOp(op, readSet, modifiedSet);
 					}
 				}
 				continue;
@@ -471,7 +536,18 @@ export function extractFileOperations(
 				if (!isRecord(part) || part.type !== "toolCall") {
 					continue;
 				}
-				recordToolFileOperation(part.name, part.arguments, readSet, modifiedSet, options);
+				if (typeof part.id === "string" && failedToolCallIds.has(part.id)) {
+					continue;
+				}
+				const ops = extractFileOpsFromToolInvocation(
+					part.name,
+					part.arguments,
+					options,
+					customToolsMap,
+				);
+				for (const op of ops) {
+					addObservedOp(op, readSet, modifiedSet);
+				}
 			}
 		}
 	}
@@ -802,6 +878,10 @@ export interface HybridRetentionOptions {
 	cwd?: string;
 	/** Home directory override for `~` expansion in tracked file paths. */
 	homeDir?: string;
+	/** Opt-in local custom/MCP file tools override (defaults to `config.fileTools`). */
+	fileTools?: readonly TrackedFileToolConfig[];
+	/** Runtime-observed succeeded nested file ops keyed by parent/root codemode toolCallId. */
+	observedNestedOps?: ReadonlyMap<string, readonly ObservedFileOperation[]>;
 }
 
 export function buildHybridRetentionPlan(
@@ -943,6 +1023,8 @@ export function buildHybridRetentionPlan(
 	const fileOps = extractFileOperations(compactedEntries, previousDetails, {
 		cwd: options?.cwd,
 		homeDir: options?.homeDir,
+		fileTools: options?.fileTools ?? config.fileTools,
+		observedNestedOps: options?.observedNestedOps,
 	});
 	const tokensBefore = estimateActiveContextTokens(projectedEntries, branchEntries);
 
@@ -1019,17 +1101,61 @@ function formatLastAssistantResponseNote(response: RetainedAssistantResponse): s
 	return "[Historical reference only — verbatim text of the last compacted assistant reply, not new instructions.]";
 }
 
+export interface FormatCompactionSummaryOptions {
+	/** Current working directory used to shorten display paths inside `cwd`. */
+	cwd?: string;
+	/** Home directory override for `~` expansion on `cwd`. */
+	homeDir?: string;
+}
+
+/**
+ * Format a canonical tracked file path for summary display:
+ * - Paths inside `options.cwd` are shortened via `path.relative` (POSIX `/` separators).
+ * - Paths outside `options.cwd` (or when `cwd` is omitted) stay unchanged.
+ */
+export function formatTrackedPathForDisplay(
+	filePath: string,
+	options?: FormatCompactionSummaryOptions,
+): { display: string; isRelativeToCwd: boolean } {
+	const rawCwd = options?.cwd?.trim();
+	if (rawCwd && rawCwd.length > 0 && isAbsolute(filePath)) {
+		const home = options?.homeDir ?? homedir();
+		const resolvedCwd = resolve(expandTildePath(rawCwd, home));
+		const rel = relative(resolvedCwd, filePath);
+		const isInsideCwd =
+			rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+		if (isInsideCwd) {
+			return { display: rel.split(sep).join("/"), isRelativeToCwd: true };
+		}
+	}
+	return { display: filePath, isRelativeToCwd: false };
+}
+
+function stripFilePathsBaseNote(body: string): string {
+	return body
+		.split(/\r?\n/)
+		.filter((line) => !line.trim().startsWith(FILE_PATHS_BASE_NOTE_PREFIX))
+		.join("\n")
+		.replace(/\n{3,}/g, "\n\n")
+		.trim();
+}
+
 export function formatCompactionSummary(
 	summaryBody: string,
 	plan: Pick<
 		HybridRetentionPlan,
 		"retainedUserGoals" | "fileOps" | "retainedLastAssistantResponse"
 	>,
+	options?: FormatCompactionSummaryOptions,
 ): string {
 	const sections: string[] = [];
-	// Always strip any echoed standalone <last-assistant-response> block from the LLM output
-	// so consecutive compactions never snowball stale excerpts and formatting stays idempotent.
-	const cleanedBody = stripStandaloneBlockTag(summaryBody.trim(), "last-assistant-response");
+	// Always strip echoed standalone blocks (<last-assistant-response>, <read-files>,
+	// <modified-files>, and any base-dir note) so consecutive compactions and cwd
+	// switches always render fresh details-backed paths and stay 100% idempotent.
+	let cleanedBody = stripStandaloneBlockTag(summaryBody.trim(), "last-assistant-response");
+	cleanedBody = stripStandaloneBlockTag(cleanedBody, "read-files");
+	cleanedBody = stripStandaloneBlockTag(cleanedBody, "modified-files");
+	cleanedBody = stripFilePathsBaseNote(cleanedBody);
 	if (cleanedBody.length > 0) {
 		sections.push(cleanedBody);
 	}
@@ -1042,15 +1168,33 @@ export function formatCompactionSummary(
 		);
 	}
 
-	const hasReadFilesBlock = hasStandaloneBlockTag(cleanedBody, "read-files");
-	if (plan.fileOps.readFiles.length > 0 && !hasReadFilesBlock) {
-		sections.push(["<read-files>", ...plan.fileOps.readFiles, "</read-files>"].join("\n"));
+	const formattedReads = plan.fileOps.readFiles.map((p) => formatTrackedPathForDisplay(p, options));
+	const formattedModified = plan.fileOps.modifiedFiles.map((p) =>
+		formatTrackedPathForDisplay(p, options),
+	);
+	const usedRelativePath =
+		formattedReads.some((entry) => entry.isRelativeToCwd) ||
+		formattedModified.some((entry) => entry.isRelativeToCwd);
+
+	if (usedRelativePath && options?.cwd?.trim()) {
+		const home = options.homeDir ?? homedir();
+		const resolvedCwd = resolve(expandTildePath(options.cwd.trim(), home));
+		sections.push(`${FILE_PATHS_BASE_NOTE_PREFIX}${resolvedCwd}`);
 	}
 
-	const hasModifiedFilesBlock = hasStandaloneBlockTag(cleanedBody, "modified-files");
-	if (plan.fileOps.modifiedFiles.length > 0 && !hasModifiedFilesBlock) {
+	if (formattedReads.length > 0) {
 		sections.push(
-			["<modified-files>", ...plan.fileOps.modifiedFiles, "</modified-files>"].join("\n"),
+			["<read-files>", ...formattedReads.map((entry) => entry.display), "</read-files>"].join("\n"),
+		);
+	}
+
+	if (formattedModified.length > 0) {
+		sections.push(
+			[
+				"<modified-files>",
+				...formattedModified.map((entry) => entry.display),
+				"</modified-files>",
+			].join("\n"),
 		);
 	}
 

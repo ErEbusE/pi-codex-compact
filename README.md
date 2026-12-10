@@ -10,8 +10,8 @@
 
 - **同前缀缓存友好总结（Same-Prefix Cache-Friendly Summarization）**
   总结时保留原系统提示、工具定义与完整对话前缀，只在末尾追加结构化总结指令，并设置 `toolChoice: "none"`，尽量命中服务端 KV Cache。
-- **双层防超窗退化（Pre-trim + Overflow Drop Retries）**
-  接近窗口上限时优先把超大的 `toolResult` 替换为占位文本；若总结请求仍然上下文溢出，则从头部成组删除最旧历史（确保 `assistant(toolCall)` 与对应 `toolResult` 成对移除）后重试。必要时回退到序列化文本 transcript 总结。
+- **双层防超窗退化与分层错误分类（Pre-trim + Overflow Recovery + Layered Error Classification）**
+  接近窗口上限时优先把超大的 `toolResult` 替换为占位文本；通过 `onResponse` 关联 HTTP 状态码并运行时懒加载 Pi 宿主 `@earendil-works/pi-ai` 的错误分类器（`isContextOverflow` / `isRetryableAssistantError`），对上下文溢出（含 `413` / 静默 `stop` 溢出 / `length+0`）触发序列化 transcript 兜底或成组去头重试，对 `401/402/403/404`、非可重试 `429` 配额耗尽、HTTP-200 SSE 配额错误与 `5xx` 直接快速失败，避免无意义的重复扣费请求。
 - **异步预压缩 + Live Suffix 原子安装（Speculative Async Compaction）**
   超过异步阈值后在后台生成摘要，前台零阻塞；安装时校验分支与模型一致性，并把 `firstKeptEntryId` 对齐到 live suffix 起点，保证并发期间新增的回复和工具结果不丢失。
 - **精细触发策略（Proportional / BodyAfterPrefix / PostTurn / ModelDownshift）**
@@ -20,7 +20,7 @@
   - 回合结束空闲时按 `postTurnPercent` 预压缩；
   - 从大窗口模型切到小窗口模型前，先用旧模型预压缩。
 - **混合保留策略（Hybrid Retention）**
-  最近 `keepRecentTokens` 的完整交互后缀保持原样；被压缩区间内的用户原话以 `<retained-user-goals>` 块保留；同时累积追踪 `<read-files>` 与 `<modified-files>`。
+  最近 `keepRecentTokens` 的完整交互后缀保持原样；被压缩区间内的用户原话以 `<retained-user-goals>` 块保留；同时通过运行时嵌套调用事件（`tool_execution_start` / `tool_result` / `tool_execution_end`）与持久化的 `nestedCalls` 确定性累积追踪 `<read-files>` 与 `<modified-files>`（内部存储 canonical 绝对路径去重，摘要输出时对 `cwd` 内文件展示相对路径并附单行基准目录说明，并支持通过 `fileTools` 显式接入自定义本地 / MCP 文件工具）。
 - **Pi 原生兼容**
   不在 `context` 钩子中篡改消息列表，避免额外的 Prompt Cache 失效，也让状态栏的 token 估算保持准确。
 
@@ -75,11 +75,18 @@ pi install .
       "autoCompactPercent": 70,
       "hardWindowPercent": 85
     }
-  }
+  },
+  "fileTools": [
+    {
+      "name": "mcp__filesystem__read_file",
+      "operation": "read",
+      "pathArgument": "path"
+    }
+  ]
 }
 ```
 
-`modelOverrides` 的 key 必须是精确的 `"provider/modelId"`。
+`modelOverrides` 的 key 必须是精确的 `"provider/modelId"`。`fileTools` 仅匹配精确工具名（不支持通配符），每项包含 `name`、`operation`（`"read"` / `"write"`）、`pathArgument`（字符串或字符串数组）和可选的 `baseDir`；项目级配置中的 `fileTools` 仅在受信任项目（`projectTrusted: true`）中生效。
 
 主要字段：
 
@@ -101,6 +108,7 @@ pi install .
 | `fallbackToSerializedTranscript` | `true` | 同前缀请求失败时是否回退到序列化 transcript |
 | `summaryOutputReserveTokens` | `8192` | 为摘要输出预留的 token |
 | `showStatus` | `true` | 是否在 TUI 状态栏显示压缩状态 |
+| `fileTools` | `[]` | 可选的自定义本地 / MCP 文件工具精确白名单（`name` / `operation` / `pathArgument` / 可选 `baseDir`） |
 
 还可以设置可选的绝对上限：`autoCompactTokenLimit`、`bodyAfterPrefixTokenLimit`。
 

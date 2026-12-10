@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 
 import { DEFAULT_CODEX_COMPACT_CONFIG, resolveModelCompactConfig, validateConfig } from "../src/config.ts";
 import {
+	FILE_PATHS_BASE_NOTE_PREFIX,
 	GIANT_THINKING_DIVERT_THRESHOLD_TOKENS,
 	LAST_ASSISTANT_RESPONSE_CLOSE,
 	LAST_ASSISTANT_RESPONSE_OPEN,
@@ -14,6 +15,7 @@ import {
 	extractRetainedLastAssistantResponse,
 	extractRetainedUserGoals,
 	formatCompactionSummary,
+	formatTrackedPathForDisplay,
 	isValidCutPointMessage,
 	normalizeTrackedFilePath,
 	stripStandaloneBlockTag,
@@ -383,7 +385,8 @@ test("formatCompactionSummary still appends blocks when prose mentions paired ta
 	assert.ok(formatted.includes("<modified-files>\nsrc/b.ts\n</modified-files>"));
 });
 
-test("extractFileOperations parses codemode tools.read/write/edit calls including nested objects", () => {
+test("extractFileOperations ignores raw codemode source text, filters failed/non-ok calls, and merges runtime observedNestedOps", () => {
+	const cwd = "/work/app";
 	const entries: SessionEntryLike[] = [
 		makeMessageEntry("a1", {
 			role: "assistant",
@@ -394,22 +397,180 @@ test("extractFileOperations parses codemode tools.read/write/edit calls includin
 					name: "codemode",
 					arguments: {
 						code: `
-const [r1, e1, w1] = await Promise.allSettled([
-  tools.read({ path: "src/config.ts", offset: 1, limit: 50 }),
-  tools.edit({ edits: [{ oldText: "if (a) { b(); }", newText: "if (a) { c(); }" }], path: "src/summarizer.ts" }),
-  tools.write({ file_path: 'docs/DESIGN.md', content: "hello" }),
-]);
+// Comment with fake call: tools.write({ path: "src/comment-only.ts", content: "x" })
+if (false) {
+  await tools.edit({ path: "src/dead-branch.ts" });
+}
+await tools.read({ path: "src/config.ts" });
+await tools.write({ path: "src/big-file.ts", content: "x".repeat(12000) });
 `,
 					},
+				},
+				{ type: "toolCall", id: "direct-ok", name: "read", arguments: { path: "src/ok.ts" } },
+				{ type: "toolCall", id: "direct-fail", name: "edit", arguments: { path: "src/failed-edit.ts" } },
+			],
+			timestamp: 1,
+		}),
+		makeMessageEntry("tr-cm1", {
+			role: "toolResult",
+			toolCallId: "cm1",
+			toolName: "codemode",
+			content: [{ type: "text", text: "Script completed" }],
+			nestedCalls: {
+				complete: false,
+				calls: [
+					{ id: "cm1/1", name: "read", arguments: { path: "src/config.ts" }, status: "ok" },
+					// >8 KiB write: arguments omitted by Pi NestedCallRecorder
+					{ id: "cm1/2", name: "write", argumentsBytes: 12100, status: "ok" },
+					{ id: "cm1/3", name: "edit", arguments: { path: "src/errored-nested.ts" }, status: "error" },
+					{ id: "cm1/4", name: "write", arguments: { path: "src/cancelled-nested.ts" }, status: "cancelled" },
+					{ id: "cm1/5", name: "write", arguments: { path: "src/unfinished-nested.ts" }, status: "unfinished" },
+				],
+			},
+			timestamp: 2,
+		}),
+		makeMessageEntry("tr-ok", {
+			role: "toolResult",
+			toolCallId: "direct-ok",
+			toolName: "read",
+			isError: false,
+			content: [{ type: "text", text: "ok" }],
+			timestamp: 3,
+		}),
+		makeMessageEntry("tr-fail", {
+			role: "toolResult",
+			toolCallId: "direct-fail",
+			toolName: "edit",
+			isError: true,
+			content: [{ type: "text", text: "permission denied" }],
+			timestamp: 4,
+		}),
+	];
+
+	const observedNestedOps = new Map([
+		[
+			"cm1",
+			[
+				{ operation: "read" as const, path: "/work/app/src/config.ts", callId: "cm1/1" },
+				{ operation: "modify" as const, path: "/work/app/src/big-file.ts", callId: "cm1/2" },
+			],
+		],
+	]);
+
+	const ops = extractFileOperations(buildSimpleProjection(entries), undefined, {
+		cwd,
+		observedNestedOps,
+	});
+	assert.deepEqual(ops.readFiles, ["/work/app/src/config.ts", "/work/app/src/ok.ts"]);
+	assert.deepEqual(ops.modifiedFiles, ["/work/app/src/big-file.ts"]);
+});
+
+test("normalizeTrackedFilePath rejects non-local URIs, handles file://, preserves filename spaces, and opt-in fileTools avoids guessing MCP", () => {
+	const cwd = "/work/app";
+	assert.equal(normalizeTrackedFilePath("https://example.com/a.ts", { cwd }), null);
+	assert.equal(normalizeTrackedFilePath("http://example.com/a.ts", { cwd }), null);
+	assert.equal(normalizeTrackedFilePath("s3://bucket/key.json", { cwd }), null);
+	assert.equal(normalizeTrackedFilePath("git://github.com/org/repo.git", { cwd }), null);
+	assert.equal(normalizeTrackedFilePath("obsidian://open?vault=notes", { cwd }), null);
+	assert.equal(normalizeTrackedFilePath("file:///work/app/src/a.ts", { cwd }), "/work/app/src/a.ts");
+	assert.equal(normalizeTrackedFilePath("  leading-space.ts", { cwd }), "/work/app/  leading-space.ts");
+	assert.equal(normalizeTrackedFilePath("   ", { cwd }), null);
+
+	// Directory containment uses path.relative, not string prefix (/work/app-new is outside /work/app)
+	assert.deepEqual(formatTrackedPathForDisplay("/work/app/src/a.ts", { cwd }), {
+		display: "src/a.ts",
+		isRelativeToCwd: true,
+	});
+	assert.deepEqual(formatTrackedPathForDisplay("/work/app-new/src/a.ts", { cwd }), {
+		display: "/work/app-new/src/a.ts",
+		isRelativeToCwd: false,
+	});
+
+	const mcpEntries: SessionEntryLike[] = [
+		makeMessageEntry("a1", {
+			role: "assistant",
+			content: [
+				{
+					type: "toolCall",
+					id: "gh1",
+					name: "mcp__github__get_file_contents",
+					arguments: { path: "README.md" },
+				},
+				{
+					type: "toolCall",
+					id: "fs1",
+					name: "mcp__filesystem__read_multiple_files",
+					arguments: { paths: ["src/a.ts", "https://remote.example/ignore.ts", "src/b.ts"] },
+				},
+				{
+					type: "toolCall",
+					id: "fs2",
+					name: "mcp__filesystem__write_file",
+					arguments: { path: "notes.md" },
 				},
 			],
 			timestamp: 1,
 		}),
 	];
 
-	const ops = extractFileOperations(buildSimpleProjection(entries));
-	assert.deepEqual(ops.readFiles, ["src/config.ts"]);
-	assert.deepEqual(ops.modifiedFiles, ["docs/DESIGN.md", "src/summarizer.ts"]);
+	// Without opt-in fileTools, NO MCP tool is tracked
+	const withoutOptIn = extractFileOperations(buildSimpleProjection(mcpEntries), undefined, { cwd });
+	assert.deepEqual(withoutOptIn.readFiles, []);
+	assert.deepEqual(withoutOptIn.modifiedFiles, []);
+
+	// With exact opt-in fileTools (including string[] pathArgument and custom baseDir)
+	const withOptIn = extractFileOperations(buildSimpleProjection(mcpEntries), undefined, {
+		cwd,
+		fileTools: [
+			{ name: "mcp__filesystem__read_multiple_files", operation: "read", pathArgument: "paths" },
+			{ name: "mcp__filesystem__write_file", operation: "modify", pathArgument: "path", baseDir: "/shared/notes" },
+		],
+	});
+	assert.deepEqual(withOptIn.readFiles, ["/work/app/src/a.ts", "/work/app/src/b.ts"]);
+	assert.deepEqual(withOptIn.modifiedFiles, ["/shared/notes/notes.md"]);
+});
+
+test("formatCompactionSummary strips echoed file blocks, shortens paths inside cwd with single base note, and keeps outside paths absolute", () => {
+	const echoedBody = [
+		"## Goal\nShip Pi 1.9.0 hardening",
+		`${FILE_PATHS_BASE_NOTE_PREFIX}/work/old-dir`,
+		"<read-files>\nstale-old-file.ts\n</read-files>",
+		"<modified-files>\nstale-old-mod.ts\n</modified-files>",
+	].join("\n\n");
+
+	const formatted = formatCompactionSummary(
+		echoedBody,
+		{
+			retainedUserGoals: [],
+			fileOps: {
+				readFiles: ["/work/app/src/config.ts", "/work/old-tree/src/legacy.ts"],
+				modifiedFiles: ["/work/app/src/index.ts"],
+			},
+		},
+		{ cwd: "/work/app" },
+	);
+
+	assert.ok(!formatted.includes("stale-old-file.ts"));
+	assert.ok(!formatted.includes("stale-old-mod.ts"));
+	assert.ok(!formatted.includes("/work/old-dir"));
+	assert.equal(formatted.split(FILE_PATHS_BASE_NOTE_PREFIX).length - 1, 1);
+	assert.ok(formatted.includes(`${FILE_PATHS_BASE_NOTE_PREFIX}/work/app`));
+	assert.ok(formatted.includes("<read-files>\nsrc/config.ts\n/work/old-tree/src/legacy.ts\n</read-files>"));
+	assert.ok(formatted.includes("<modified-files>\nsrc/index.ts\n</modified-files>"));
+
+	// Idempotent on second formatting pass
+	const secondPass = formatCompactionSummary(
+		formatted,
+		{
+			retainedUserGoals: [],
+			fileOps: {
+				readFiles: ["/work/app/src/config.ts", "/work/old-tree/src/legacy.ts"],
+				modifiedFiles: ["/work/app/src/index.ts"],
+			},
+		},
+		{ cwd: "/work/app" },
+	);
+	assert.equal(secondPass, formatted);
 });
 
 test("extractRetainedUserGoals filters low-signal continuation/confirmation pings and deduplicates repeated goals", () => {

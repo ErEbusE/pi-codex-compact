@@ -2,8 +2,8 @@
 
 > - **Project**: `pi-codex-compact`（codename: **ORION**）
 > - **Status**: Active（活架构与契约规范）
-> - **Synced-Baseline**: `14c7610`（2026-12-03）
-> - **Target-Runtime**: Pi v1.6.1 / Node `>=22`（原生 Type-Stripping，当前验证环境 Node 26）
+> - **Synced-Baseline**: `HEAD`（2026-12-11，Pi v1.9.0 对齐强化）
+> - **Target-Runtime**: Pi v1.9.0 / Node `>=22`（原生 Type-Stripping，当前验证环境 Node 26）
 > - **SSOT-Pointers**: 类型契约见 `src/types.ts`；默认配置见 `src/config.ts`；用户配置与命令说明见 `README.md`
 > - **Owner**: Main Session（Architect / Integrator）
 
@@ -24,6 +24,7 @@
    - **超窗恢复优先级**：
      - 当 `fallbackToSerializedTranscript: true`（默认）时，若同前缀请求遇到上下文溢出（或被 Provider 拒绝 / 返回截断或空摘要），直接切到覆盖完整 `messagesToSummarize` 的 `serialized_fallback`，避免静默丢弃最早历史；
      - 当 `fallbackToSerializedTranscript: false` 时，遇到上下文溢出才触发最多 `maxOverflowDropRetries` 次**成组去头重试（`dropOldestMessageGroup`）**——保留前置 `system` 消息，成对移除 `assistant(toolCall)` 与对应 `toolResult`，并确保剩余对话以 `role: "user"` 开头，防止 400 协议错误。
+   - **分层错误分类与快速失败（Layered Error Classification）**：通过 `streamSimple` 的 `onResponse` 关联 HTTP 状态码，并在 `src/index.ts` 运行时懒加载宿主根入口 `@earendil-works/pi-ai` 的 `isContextOverflow` / `isRetryableAssistantError`（单测与离线环境自动回退到本地收紧规则）。上下文溢出（含 `413`、`length+0` 与静默 `stop` 溢出）按上述策略恢复；`401/402/403/404`、非可重试 `429` 配额耗尽、HTTP-200 SSE 配额错误与 `5xx` 直接快速失败，不再触发无意义的 `serialized_fallback`。
    - **中止不降级**：收到 `AbortSignal` 中止或 `stopReason === "aborted"` 时立即抛出 AbortError，绝不触发回退调用。
 3. **精细触发与窗口状态机（Proportional / BodyAfterPrefix / PostTurn / ModelDownshift）**
    - 比例上限 `min(autoCompactTokenLimit, floor(contextWindow * autoCompactPercent / 100))`，避免大窗口模型过晚压缩。
@@ -38,7 +39,7 @@
    - 合法切点校验（`isValidCutPointMessage`）：绝不切在 `toolResult`、`system`、`compactionSummary` 或 `error` / `aborted` / 空内容 / 纯 `thinking` 的 `assistant` 消息上。
    - 通过 `firstKeptEntryId` 原样保留最近 `keepRecentTokens` 的完整交互后缀；从被压缩区间按 `retainedUserMessagesMaxTokens` 倒序提取历史用户原话锚点（过滤低信号确认/继续语并去重，最终按时间顺序输出），以 `<retained-user-goals>` 嵌入摘要。
    - **最后一轮纯文本回复有界兜底（`<last-assistant-response>`）**：当最后一条不含 `toolCall`、非 `error`/`aborted` 的最终 `assistant` 回复落入被压缩区（例如单条超 `keepRecentTokens`、降窗收紧，或唯一保留条目被巨型 `thinking`（`>= 4000` tokens 且大于正文）主导而主动转入兜底），且 `keptEntries` 中无更新的 `assistant` 消息、非 `mid_turn` 且 `keepRecentTokens > 0` 时，程序确定性剥离 `thinking`、按阶段与目标窗口比例上限（常规 `min(3000, 10% window)`、`overflow` `min(1500, 5% window)`，并与 `<retained-user-goals>` 共享小窗锚点总预算）做 35%/65% 头尾截断，转义同名标签并附“仅供历史参考、非新指令”标注后写入摘要尾部；连续压缩时先让总结模型吸收旧块事实，再由 `formatCompactionSummary` 剥离模型可能回显的旧块，防止滚雪球。
-   - 确定性累积追踪 `<read-files>`（仅真实读文件工具，不含目录/搜索工具）与 `<modified-files>`（含解析 `codemode` 内的 `tools.read/write/edit` 调用）。
+   - 确定性累积追踪 `<read-files>`（仅真实读文件工具，不含目录/搜索工具）与 `<modified-files>`：结合运行时嵌套调用事件（`tool_execution_start` / `tool_result` / `tool_execution_end`，补齐 Pi 1.9 `NestedCallRecorder` 的 8 KiB / 32 KiB 截断盲区并过滤失败/取消/未完成调用）与持久化 `nestedCalls`（已移除静态源码正则兜底），支持 opt-in 精确名 `fileTools` 白名单；执行与 `details` 统一按 canonical 绝对路径存储去重（拒绝非本地 URI、支持 `file://`、保留合法文件名空格），摘要输出层将 `cwd` 内路径缩短为相对路径并仅输出一行 `Relative paths below are relative to <cwd>` 基准说明（重压时自动剥离模型回显块保持幂等）。
    - **不在 `context` 钩子篡改消息列表**：零额外 Prompt Cache 失效、状态栏 Token 估算准确、禁用插件后 `pi --resume` 100% 原生可用。
 
 > 具体配置字段默认值与环境变量映射以 `src/config.ts` 和 `README.md` 为准，本文档不重复维护数值快照。
@@ -52,11 +53,11 @@
 | `src/types.ts` | 全部共享结构化类型契约（单一事实源） | 零依赖（纯 TypeScript 类型） |
 | `src/config.ts` | 默认配置、全局/项目配置读取与校验、环境变量覆盖、`modelOverrides` 深合并与每模型解析（`DEFAULT_CODEX_COMPACT_CONFIG`、`validateConfig`、`loadCodexCompactConfig`、`resolveModelCompactConfig`） | `node:fs`、`node:os`、`node:path`、`./types.ts` |
 | `src/token-window.ts` | 窗口状态机（`WindowState`）、基线记录、窗口推进、Token 估算与触发决策（`WINDOW_STATE_CUSTOM_TYPE`、`restoreWindowStateFromEntries`、`estimateActiveContextTokens`、`recordServerUsageBaseline`、`advanceWindowState`、`computeContextWindowStatus`、`evaluateCompactionTrigger`） | 仅 `./types.ts` |
-| `src/history-retention.ts` | 简易会话投影（含 `context_edit` / compaction `systemMessage` / `custom_message` / `branch_summary`）、合法切点查找、混合保留规划（含巨型 `thinking` 分流与最后纯文本回复有界兜底）、用户原话锚点提取、文件操作累积追踪、最终摘要格式化与块幂等净化（`buildSimpleProjection`、`isValidCutPointMessage`、`extractFileOperations`、`extractRetainedUserGoals`、`extractRetainedLastAssistantResponse`、`buildHybridRetentionPlan`、`stripStandaloneBlockTag`、`formatCompactionSummary`） | `./token-window.ts`、`./types.ts` |
-| `src/summarizer.ts` | 缓存友好同前缀请求构造、Pi v1.6.1 兼容消息转换、事前大工具输出裁剪、上下文溢出识别、成组去头重试、增量更新 Prompt、截断/空响应/toolUse 校验、序列化文本兜底（`convertAgentMessagesToLlm`、`preTrimLargeToolResults`、`dropOldestMessageGroup`、`serializeMessagesForFallback`、`isContextOverflowErrorMessage`、`summarizeForCompaction`） | 仅 `./types.ts` |
+| `src/history-retention.ts` | 简易会话投影（含 `context_edit` / compaction `systemMessage` / `custom_message` / `branch_summary`）、合法切点查找、混合保留规划（含巨型 `thinking` 分流与最后纯文本回复有界兜底）、用户原话锚点提取、文件操作累积追踪（canonical 绝对路径去重 + 摘要相对路径格式化 + opt-in `fileTools`）、最终摘要格式化与块幂等净化（`buildSimpleProjection`、`isValidCutPointMessage`、`extractFileOpsFromToolInvocation`、`extractFileOperations`、`formatTrackedPathForDisplay`、`extractRetainedUserGoals`、`extractRetainedLastAssistantResponse`、`buildHybridRetentionPlan`、`stripStandaloneBlockTag`、`formatCompactionSummary`） | `node:path`、`node:url`、`./token-window.ts`、`./types.ts` |
+| `src/summarizer.ts` | 缓存友好同前缀请求构造、Pi 兼容消息转换、事前大工具输出裁剪、分层上下文溢出与回退资格分类（HTTP 状态码关联 + 上游分类器委托 + 本地收紧回退）、成组去头重试、增量更新 Prompt、截断/空响应/toolUse 校验、序列化文本兜底（`convertAgentMessagesToLlm`、`preTrimLargeToolResults`、`dropOldestMessageGroup`、`serializeMessagesForFallback`、`extractCorrelatedHttpStatus`、`classifyContextOverflow`、`classifyFallbackEligibility`、`isContextOverflowErrorMessage`、`summarizeForCompaction`） | 仅 `./types.ts` |
 | `src/async-compactor.ts` | 后台单飞异步压缩生命周期、`AbortController` 管理、去重/取代/等待、分支与 live suffix 一致性校验（`AsyncCompactor`、`resolveAsyncInstall`） | 仅 `./types.ts` |
 | `src/ui-status.ts` | TUI 状态栏格式化（插件开+自动开 `7.6%/1.0M (auto 0)`、插件开+自动关 `7.6%/1.0M (0)`、插件关返回 `undefined` 交还原生，以及阈值着色 `resolveStatusBarColor`）、`pi-custom-footer` 事件常量、详细报告格式化、`/codex-compact` 参数解析与补全（无参切换插件开关 + `auto [on|off]` / `status` / `reset-window` / `help`） | 仅 `./types.ts` |
-| `src/index.ts` | Pi Extension 入口与适配器层：导出工厂 `createCodexCompactExtension(deps?)` 与默认实例，绑定 9 个生命周期钩子、`/codex-compact` 命令（含 Tab 补全）、Pi 原生 `Auto-compact` 设置联动（`pi.getSettings()` + 事件驱动 `fs.watch` 绕行监听 `settings.json`）与可选 `pi-custom-footer` 零依赖事件桥接（插件关闭时自动 `unregister` 交还原生显示），桥接 `ctx.modelRegistry.streamSimple` 与会话条目持久化 | `node:fs`、`node:os`、`node:path` 及内部 `./*.ts`（零 `@earendil-works/*` 导入） |
+| `src/index.ts` | Pi Extension 入口与适配器层：导出工厂 `createCodexCompactExtension(deps?)` 与默认实例，绑定 12 个生命周期钩子（含运行时嵌套调用文件追踪 `tool_execution_start` / `tool_result` / `tool_execution_end`）、`/codex-compact` 命令（含 Tab 补全）、Pi 原生 `Auto-compact` 设置联动（`pi.getSettings()` + 事件驱动 `fs.watch` 绕行监听 `settings.json`）与可选 `pi-custom-footer` 零依赖事件桥接（插件关闭时自动 `unregister` 交还原生显示），通过 `onResponse` 关联 HTTP 状态并运行时懒加载根入口 `@earendil-works/pi-ai` 分类器，桥接 `ctx.modelRegistry.streamSimple` 与会话条目持久化 | `node:fs`、`node:os`、`node:path` 及内部 `./*.ts`（零静态 `@earendil-works/*` 导入；仅运行时 `import("@earendil-works/pi-ai")` 懒加载兜底） |
 
 **依赖方向约束**：`types.ts` 位于最底层；`config` / `token-window` / `summarizer` / `async-compactor` / `ui-status` 互不循环依赖；`history-retention` 单向复用 `token-window` 的估算函数；`index.ts` 作为唯一装配层汇总所有核心模块。
 
@@ -64,7 +65,7 @@
 
 ## 3. Pi 生命周期事件编排（`src/index.ts`）
 
-`src/index.ts` 通过单调递增的 `sessionEpoch`（防止跨分支/重载脏写入）和 `activeCompactionToken`（防止同会话并发重入）协调以下 9 个生命周期钩子：
+`src/index.ts` 通过单调递增的 `sessionEpoch`（防止跨分支/重载脏写入）和 `activeCompactionToken`（防止同会话并发重入）协调以下 12 个生命周期钩子（除 9 个会话/回合钩子外，还订阅 `tool_execution_start` / `tool_result` / `tool_execution_end` 维护有界运行时嵌套调用文件操作缓存，并在 `session_start` / `session_tree` / `session_shutdown` 时清理或按分支剪枝）：
 
 1. **`session_start`**
    - 递增 `sessionEpoch`，调用 `loadCodexCompactConfig({ cwd, override })` 加载合并配置并记录 sources/warnings；
@@ -142,6 +143,7 @@
 | 2026-11-27 | `ec55143` | **Pi v1.6.1 协议对齐**：对齐 `bashExecution` 文本格式、`fullOutputError` 截断提示、`branchSummary` / `compactionSummary` 包装结构及 `request_too_large` 边界正则，保持同前缀消息与宿主字节级一致。 |
 | 2026-12-03 | `6f42c1e` | **最后一轮纯文本回复有界兜底（零侵入投影层）**：放弃在 `context` 钩子或 `context_edit` 动态改写历史条目 `thinking` 及复杂的 `isSplitTurn` 回溯配对（避免 Prompt Cache 击穿与会话树污染）；改为在 `history-retention.ts` 实现单源双通道兜底——单条超预算、降窗收紧或唯一保留条目被巨型 `thinking` 主导时，剥离 `thinking` 并将纯文本头尾截断写入摘要尾部 `<last-assistant-response>` 块（按阶段限额、转义防注入、连续压缩吸收后剥离旧块），同时修复 `isValidCutPointMessage` 误放行纯 `thinking` 消息。 |
 | 2026-12-03 | `8742d8d+` | **拆分插件开关与自动压缩开关 + 精简 Slash 命令**：无参 `/codex-compact` 切换插件总开关（关闭即退回 Pi 原生压缩并反注册/清空状态栏）；自动压缩开关默认单向跟随 Pi `/settings`（通过事件驱动 `fs.watch` 绕行监听 `settings.json` 实时刷新状态栏，未来若 Pi 开放 `settings_change` 钩子再迁移），并支持 `/codex-compact auto [on|off]` 做会话级临时覆盖（不反向改写 Pi 全局配置；关闭自动时仍接管手动 `/compact` 并拦截原生 `threshold` 自动触发）。移除冗余子命令 `now` / `config` / `toggle` / `on` / `off`，新增 `getArgumentCompletions` 补全。 |
+| 2026-12-11 | `HEAD` | **Pi v1.9.0 对齐与三项架构强化**：1) 废弃纯正则错误分类，改为 `onResponse` HTTP 状态关联 + 懒加载宿主根入口 `@earendil-works/pi-ai` 分类器 + 本地收紧回退，对 401/402/403/404、配额耗尽 429/SSE 与 5xx 直接快速失败；2) 移除不可靠的 `codemode` 源码正则兜底，改由运行时 `tool_execution_start`/`tool_result`/`tool_execution_end` 补齐 Pi 1.9 `NestedCallRecorder` 8 KiB/32 KiB 截断盲区并过滤失败调用，同时新增受信任项目门控的 opt-in 精确名 `fileTools` 白名单；3) 路径追踪解耦为“canonical 绝对路径存储去重（拒绝非本地 URI、支持 `file://`）+ 摘要输出层 `cwd` 相对路径展示与单行基准目录说明”，重压时自动剥离回显块保证幂等。 |
 
 ---
 

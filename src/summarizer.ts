@@ -6,7 +6,10 @@ import type {
 	LlmLikeMessage,
 	SummarizeInput,
 	SummarizeResult,
+	SummaryErrorClassifiers,
 	SummaryModelRequest,
+	SummaryModelRunnerOutput,
+	SummaryRunnerResponseMetadata,
 	ToolCallContentPart,
 	ToolLike,
 	ToolResultLikeMessage,
@@ -141,25 +144,43 @@ const UNAMBIGUOUS_OVERFLOW_PATTERNS: readonly RegExp[] = [
 
 const GENERAL_OVERFLOW_PATTERNS: readonly RegExp[] = [
 	/too\s+many\s+(?:input\s+)?tokens/i,
-	/exceed(?:s|ed)?\s+(?:the\s+)?max(?:imum)?/i,
-	/token[\s_-]?limit/i,
+	/exceed(?:s|ed)?\s+(?:the\s+)?max(?:imum)?\s+(?:allowed\s+)?(?:input\s+|context\s+|prompt\s+|token\s+|message\s+)?(?:length|size|tokens|context|limit)/i,
+	/token[\s_-]?limit[\s_-]?exceeded/i,
+	/exceed(?:s|ed)?\s+(?:the\s+)?(?:model\s+)?token[\s_-]?limit/i,
 	/max(?:imum)?\s+number\s+of\s+tokens/i,
 	/tokens?\s+exceed(?:s|ed)?\s+(?:the\s+)?(?:limit|max)/i,
 	/exceed(?:s|ed)?\b.*?\b(?:context|token)/i,
 ];
 
 /**
- * Non-overflow throttling / transient errors that must never be mistaken for
- * context overflow (for example AWS Bedrock's "Throttling error: Too many
- * tokens, please wait before trying again.", Pi 1.8.0 #12574).
+ * Non-overflow throttling, quota, or transient errors that must never be mistaken for
+ * context overflow (e.g. AWS Bedrock throttling in Pi 1.8.0 #12574, Google AI Ultra
+ * monthly/daily allowance & plan restrictions in Pi 1.9.0 #12614).
  */
 const NON_OVERFLOW_PATTERNS: readonly RegExp[] = [
 	/^(?:Throttling error|Service unavailable):/i,
 	/too\s+many\s+requests/i,
+	/reached\s+(?:your\s+monthly|today'?s)\s+.*?(?:allowance|limit)/i,
+	/monthly\s+google\s+ai\s+ultra\s+allowance\s+reached/i,
+	/is\s+not\s+available\s+on\s+the\s+google\s+ai\s+ultra\s+plan/i,
+	/insufficient[_\s-]?quota/i,
 ];
 
 const RATE_LIMIT_PATTERN =
 	/rate[\s_-]?limit|requests?\s+per\s+min|tokens?\s+per\s+min|\b(?:rpm|tpm)\b|quota\s+exceeded/i;
+
+const TRANSPORT_ERROR_PATTERN =
+	/\b(?:ECONNRESET|ETIMEDOUT|ENOTFOUND|ECONNREFUSED|EPIPE|EAI_AGAIN)\b|fetch failed|socket hang up|network error|connection (?:closed|reset)|headers timed out|stream ended before/i;
+
+const NON_RECOVERABLE_QUOTA_OR_PLAN_PATTERN =
+	/reached\s+(?:your\s+monthly|today'?s)\s+.*?(?:allowance|limit)|monthly\s+google\s+ai\s+ultra\s+allowance\s+reached|is\s+not\s+available\s+on\s+the\s+google\s+ai\s+ultra\s+plan|insufficient[_\s-]?quota|billing|"code"\s*:\s*"?1308(?![0-9])/i;
+
+const NON_RECOVERABLE_AUTH_PATTERN =
+	/invalid\s+api\s+key|authentication\s+failed|\bunauthorized\b|\bforbidden\b|permission\s+denied|insufficient\s+authentication\s+scopes|no\s+credentials\s+for\s+provider/i;
+
+const EXPLICIT_HTTP_STATUS_PREFIX_RE =
+	/^(?:[\w .-]+ API error \((\d{3})\):|(?:HTTP\s+)?(\d{3})(?:\s|:|$))/i;
+const EXPLICIT_HTTP_STATUS_FIELD_RE = /\bstatus(?:\s+code)?[:\s]+(\d{3})\b/i;
 
 function createAbortError(message = "Compaction aborted"): Error {
 	const error = new Error(message);
@@ -566,6 +587,242 @@ export function isContextOverflowErrorMessage(errorMessage: string | undefined):
 	}
 
 	return false;
+}
+
+function isValidHttpStatus(value: unknown): value is number {
+	return typeof value === "number" && Number.isInteger(value) && value >= 100 && value <= 599;
+}
+
+function parseExplicitErrorHttpStatus(errorMessage: string | undefined): number | undefined {
+	if (!errorMessage) return undefined;
+	const trimmed = errorMessage.trim();
+	if (trimmed.length === 0) return undefined;
+	const prefixMatch = EXPLICIT_HTTP_STATUS_PREFIX_RE.exec(trimmed);
+	const prefixCode = prefixMatch ? Number(prefixMatch[1] ?? prefixMatch[2]) : Number.NaN;
+	if (Number.isInteger(prefixCode) && prefixCode >= 400 && prefixCode <= 599) {
+		return prefixCode;
+	}
+	const fieldMatch = EXPLICIT_HTTP_STATUS_FIELD_RE.exec(trimmed);
+	const fieldCode = fieldMatch ? Number(fieldMatch[1]) : Number.NaN;
+	if (Number.isInteger(fieldCode) && fieldCode >= 400 && fieldCode <= 599) {
+		return fieldCode;
+	}
+	return undefined;
+}
+
+/**
+ * Correlate observed HTTP status codes from `onResponse` with the final error.
+ *
+ * Returns an HTTP status only when it can be reliably associated with the final
+ * failure — avoiding stale retry statuses (e.g. `429 -> retry -> 200 -> SSE error`
+ * or `429 -> retry -> ECONNRESET`).
+ */
+export function extractCorrelatedHttpStatus(
+	errorMessage: string | undefined,
+	metadata?: SummaryRunnerResponseMetadata,
+): number | undefined {
+	if (isValidHttpStatus(metadata?.errorHttpStatus)) {
+		return metadata.errorHttpStatus;
+	}
+
+	const observed = Array.isArray(metadata?.observedHttpStatuses)
+		? metadata.observedHttpStatuses.filter((status): status is number => isValidHttpStatus(status))
+		: [];
+
+	const explicit = parseExplicitErrorHttpStatus(errorMessage);
+	if (explicit !== undefined) {
+		if (observed.length === 0 || observed.includes(explicit)) {
+			return explicit;
+		}
+	}
+
+	if (observed.length > 0) {
+		const hadSuccessResponse = observed.some((status) => status >= 200 && status < 300);
+		const lastStatus = observed[observed.length - 1];
+		if (
+			!hadSuccessResponse &&
+			lastStatus >= 400 &&
+			lastStatus <= 599 &&
+			!(errorMessage && TRANSPORT_ERROR_PATTERN.test(errorMessage))
+		) {
+			return lastStatus;
+		}
+	}
+
+	return undefined;
+}
+
+function normalizeMessageForUpstreamClassifier(message: AssistantLikeMessage): AssistantLikeMessage {
+	if (message.usage !== undefined) {
+		return message;
+	}
+	return {
+		...message,
+		usage: {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+	};
+}
+
+function matchesUnambiguousOverflow(errorMessage: string | undefined): boolean {
+	if (!errorMessage) return false;
+	const normalized = errorMessage.trim();
+	if (normalized.length === 0) return false;
+	for (const pattern of NON_OVERFLOW_PATTERNS) {
+		if (pattern.test(normalized)) return false;
+	}
+	for (const pattern of UNAMBIGUOUS_OVERFLOW_PATTERNS) {
+		if (pattern.test(normalized)) return true;
+	}
+	return false;
+}
+
+/**
+ * Layered context-overflow classifier combining correlated HTTP status evidence,
+ * optional upstream `@earendil-works/pi-ai` `isContextOverflow`, and tightened
+ * local fallback rules.
+ */
+export function classifyContextOverflow(
+	message: AssistantLikeMessage,
+	contextWindow: number,
+	metadata?: SummaryRunnerResponseMetadata,
+	classifiers?: SummaryErrorClassifiers,
+): boolean {
+	const correlatedStatus =
+		message.stopReason === "error"
+			? extractCorrelatedHttpStatus(message.errorMessage, metadata)
+			: undefined;
+
+	if (message.stopReason === "error") {
+		if (correlatedStatus === 413) {
+			return true;
+		}
+		if (
+			correlatedStatus === 401 ||
+			correlatedStatus === 402 ||
+			correlatedStatus === 403 ||
+			correlatedStatus === 404 ||
+			correlatedStatus === 429
+		) {
+			return false;
+		}
+		if (correlatedStatus !== undefined && correlatedStatus >= 500) {
+			return matchesUnambiguousOverflow(message.errorMessage);
+		}
+	}
+
+	const hasRealUsage = message.usage !== undefined;
+	const safeContextWindow =
+		hasRealUsage && Number.isFinite(contextWindow) && contextWindow > 0
+			? contextWindow
+			: undefined;
+
+	if (typeof classifiers?.isContextOverflow === "function") {
+		try {
+			const safeMsg = normalizeMessageForUpstreamClassifier(message);
+			const result = classifiers.isContextOverflow(safeMsg, safeContextWindow);
+			if (typeof result === "boolean") {
+				return result;
+			}
+		} catch {
+			// Fall back to local classifier if host classifier throws.
+		}
+	}
+
+	if (message.stopReason === "error") {
+		return isContextOverflowErrorMessage(message.errorMessage);
+	}
+	if (message.stopReason === "stop" && safeContextWindow !== undefined && message.usage) {
+		return message.usage.input + message.usage.cacheRead > safeContextWindow;
+	}
+	if (message.stopReason === "length" && safeContextWindow !== undefined && message.usage) {
+		return (
+			message.usage.output === 0 &&
+			message.usage.input + message.usage.cacheRead >= safeContextWindow * 0.99
+		);
+	}
+	return false;
+}
+
+/**
+ * Decide whether a failed same-prefix summarization attempt should fall back to
+ * a smaller serialized-transcript request or fast-fail immediately.
+ */
+export function classifyFallbackEligibility(
+	message: AssistantLikeMessage,
+	metadata: SummaryRunnerResponseMetadata | undefined,
+	isOverflow: boolean,
+	classifiers?: SummaryErrorClassifiers,
+): { allowFallback: boolean; reason: string } {
+	if (isOverflow) {
+		return { allowFallback: true, reason: "overflow" };
+	}
+	if (
+		message.stopReason === "length" ||
+		message.stopReason === "toolUse" ||
+		message.stopReason === "stop"
+	) {
+		return { allowFallback: true, reason: message.stopReason };
+	}
+
+	const errorText = message.errorMessage ?? "";
+	const correlatedStatus = extractCorrelatedHttpStatus(message.errorMessage, metadata);
+
+	if (
+		correlatedStatus === 401 ||
+		correlatedStatus === 402 ||
+		correlatedStatus === 403 ||
+		correlatedStatus === 404
+	) {
+		return { allowFallback: false, reason: "non_recoverable_http_status" };
+	}
+
+	if (
+		NON_RECOVERABLE_QUOTA_OR_PLAN_PATTERN.test(errorText) ||
+		NON_RECOVERABLE_AUTH_PATTERN.test(errorText)
+	) {
+		return { allowFallback: false, reason: "quota_or_auth_error" };
+	}
+
+	if (correlatedStatus === 429) {
+		if (typeof classifiers?.isRetryableAssistantError === "function") {
+			try {
+				const retryable = classifiers.isRetryableAssistantError(
+					normalizeMessageForUpstreamClassifier(message),
+				);
+				if (retryable === false) {
+					return { allowFallback: false, reason: "non_retryable_rate_limit" };
+				}
+			} catch {
+				// Fall through to transient rate limit handling.
+			}
+		}
+		return { allowFallback: true, reason: "transient_rate_limit" };
+	}
+
+	if (correlatedStatus !== undefined && correlatedStatus >= 500) {
+		return { allowFallback: false, reason: "server_error" };
+	}
+
+	return { allowFallback: true, reason: "recoverable_or_shape_error" };
+}
+
+function normalizeRunnerOutput(raw: SummaryModelRunnerOutput): {
+	message: AssistantLikeMessage;
+	metadata?: SummaryRunnerResponseMetadata;
+} {
+	if (raw && typeof raw === "object" && "message" in raw && raw.message && typeof raw.message === "object") {
+		return {
+			message: raw.message,
+			metadata: raw.metadata,
+		};
+	}
+	return { message: raw as AssistantLikeMessage };
 }
 
 export interface ConvertAgentMessagesOptions {
@@ -1054,6 +1311,7 @@ export async function summarizeForCompaction(input: SummarizeInput): Promise<Sum
 			// model ignores the prompt and actually emits stopReason: "toolUse".
 			let forceNoTools = false;
 			let retriedWithToolChoiceNone = false;
+			let allowSerializedFallback = true;
 
 			for (let attempt = 0; attempt <= maxRetries; attempt++) {
 				throwIfAborted(input.signal);
@@ -1077,22 +1335,56 @@ export async function summarizeForCompaction(input: SummarizeInput): Promise<Sum
 				};
 
 				let response: AssistantLikeMessage;
+				let metadata: SummaryRunnerResponseMetadata | undefined;
 				try {
-					response = await input.runModel(request);
+					const runnerOut = normalizeRunnerOutput(await input.runModel(request));
+					response = runnerOut.message;
+					metadata = runnerOut.metadata;
 				} catch (err) {
 					if (input.signal?.aborted || isAbortError(err)) {
 						throw createAbortError();
 					}
 					const errMsg = err instanceof Error ? err.message : String(err);
-					if (isContextOverflowErrorMessage(errMsg)) {
-						if (!input.config.fallbackToSerializedTranscript && attempt < maxRetries) {
-							const dropped = dropOldestMessageGroup(workingMessages);
-							if (dropped !== null) {
-								workingMessages = dropped;
-								droppedOldestGroups++;
-								continue;
-							}
+					const errRecord = err as { status?: unknown; observedHttpStatuses?: unknown } | null;
+					const errMeta: SummaryRunnerResponseMetadata = {
+						...(isValidHttpStatus(errRecord?.status) ? { errorHttpStatus: errRecord.status } : {}),
+						...(Array.isArray(errRecord?.observedHttpStatuses)
+							? {
+									observedHttpStatuses: errRecord.observedHttpStatuses.filter((s): s is number =>
+										isValidHttpStatus(s),
+									),
+								}
+							: {}),
+					};
+					const syntheticErrorMsg: AssistantLikeMessage = {
+						role: "assistant",
+						content: [],
+						stopReason: "error",
+						errorMessage: errMsg,
+						timestamp: Date.now(),
+					};
+					const isOverflow = classifyContextOverflow(
+						syntheticErrorMsg,
+						input.model.contextWindow,
+						errMeta,
+						input.errorClassifiers,
+					);
+					if (isOverflow && !input.config.fallbackToSerializedTranscript && attempt < maxRetries) {
+						const dropped = dropOldestMessageGroup(workingMessages);
+						if (dropped !== null) {
+							workingMessages = dropped;
+							droppedOldestGroups++;
+							continue;
 						}
+					}
+					const eligibility = classifyFallbackEligibility(
+						syntheticErrorMsg,
+						errMeta,
+						isOverflow,
+						input.errorClassifiers,
+					);
+					if (!eligibility.allowFallback) {
+						allowSerializedFallback = false;
 					}
 					primaryError = err instanceof Error ? err : new Error(errMsg);
 					break;
@@ -1103,20 +1395,47 @@ export async function summarizeForCompaction(input: SummarizeInput): Promise<Sum
 				}
 
 				if (response.stopReason === "length") {
+					const isOverflow = classifyContextOverflow(
+						response,
+						input.model.contextWindow,
+						metadata,
+						input.errorClassifiers,
+					);
+					if (isOverflow && !input.config.fallbackToSerializedTranscript && attempt < maxRetries) {
+						const dropped = dropOldestMessageGroup(workingMessages);
+						if (dropped !== null) {
+							workingMessages = dropped;
+							droppedOldestGroups++;
+							continue;
+						}
+					}
 					primaryError = new Error("Compaction summary was truncated (stopReason: length)");
 					break;
 				}
 
 				if (response.stopReason === "error") {
-					if (isContextOverflowErrorMessage(response.errorMessage)) {
-						if (!input.config.fallbackToSerializedTranscript && attempt < maxRetries) {
-							const dropped = dropOldestMessageGroup(workingMessages);
-							if (dropped !== null) {
-								workingMessages = dropped;
-								droppedOldestGroups++;
-								continue;
-							}
+					const isOverflow = classifyContextOverflow(
+						response,
+						input.model.contextWindow,
+						metadata,
+						input.errorClassifiers,
+					);
+					if (isOverflow && !input.config.fallbackToSerializedTranscript && attempt < maxRetries) {
+						const dropped = dropOldestMessageGroup(workingMessages);
+						if (dropped !== null) {
+							workingMessages = dropped;
+							droppedOldestGroups++;
+							continue;
 						}
+					}
+					const eligibility = classifyFallbackEligibility(
+						response,
+						metadata,
+						isOverflow,
+						input.errorClassifiers,
+					);
+					if (!eligibility.allowFallback) {
+						allowSerializedFallback = false;
 					}
 					primaryError = new Error(
 						response.errorMessage || "Same-prefix summarization model returned an error",
@@ -1134,6 +1453,25 @@ export async function summarizeForCompaction(input: SummarizeInput): Promise<Sum
 					primaryError = new Error(
 						"Same-prefix summarization model returned toolUse despite toolChoice: none",
 					);
+					break;
+				}
+
+				const isSilentOverflow = classifyContextOverflow(
+					response,
+					input.model.contextWindow,
+					metadata,
+					input.errorClassifiers,
+				);
+				if (isSilentOverflow) {
+					if (!input.config.fallbackToSerializedTranscript && attempt < maxRetries) {
+						const dropped = dropOldestMessageGroup(workingMessages);
+						if (dropped !== null) {
+							workingMessages = dropped;
+							droppedOldestGroups++;
+							continue;
+						}
+					}
+					primaryError = new Error("Same-prefix summarization hit silent context overflow");
 					break;
 				}
 
@@ -1158,7 +1496,7 @@ export async function summarizeForCompaction(input: SummarizeInput): Promise<Sum
 				};
 			}
 
-			if (!input.config.fallbackToSerializedTranscript) {
+			if (!input.config.fallbackToSerializedTranscript || !allowSerializedFallback) {
 				throw primaryError ?? new Error("Same-prefix summarization failed");
 			}
 		} else if (!input.config.fallbackToSerializedTranscript) {
@@ -1209,7 +1547,7 @@ export async function summarizeForCompaction(input: SummarizeInput): Promise<Sum
 
 	let fallbackResponse: AssistantLikeMessage;
 	try {
-		fallbackResponse = await input.runModel(fallbackRequest);
+		fallbackResponse = normalizeRunnerOutput(await input.runModel(fallbackRequest)).message;
 	} catch (err) {
 		if (input.signal?.aborted || isAbortError(err)) {
 			throw createAbortError();

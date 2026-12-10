@@ -36,6 +36,7 @@ interface RecordedStreamCall {
 		cacheRetention?: string;
 		reasoning?: string;
 		signal?: AbortSignal;
+		onResponse?: (response: unknown) => void;
 	};
 }
 
@@ -389,6 +390,7 @@ function createMockPiHarness(options: {
 		compactCalls,
 		appendMessage,
 		appendCustomEntry,
+		emit,
 		setIdle(value: boolean) {
 			idle = value;
 		},
@@ -600,8 +602,9 @@ describe("pi-codex-compact extension integration", () => {
 			const summary: string = result.compaction.summary;
 			assert.match(summary, /<retained-user-goals>/);
 			assert.match(summary, /Please inspect src\/config\.ts and update src\/index\.ts/);
-			assert.ok(summary.includes(`<read-files>\n${expectedConfigPath}\n</read-files>`));
-			assert.ok(summary.includes(`<modified-files>\n${expectedIndexPath}\n</modified-files>`));
+			assert.ok(summary.includes(`Relative paths below are relative to ${h.tempDir}`));
+			assert.ok(summary.includes("<read-files>\nsrc/config.ts\n</read-files>"));
+			assert.ok(summary.includes("<modified-files>\nsrc/index.ts\n</modified-files>"));
 			assert.equal(result.compaction.firstKeptEntryId, recentUser.id);
 
 			const details = result.compaction.details as CodexCompactionDetails;
@@ -1772,15 +1775,167 @@ describe("pi-codex-compact extension integration", () => {
 				total: 0,
 			});
 
-			// Now run manual compaction and verify deduplicated canonical absolute path
+			// Now run manual compaction and verify deduplicated canonical absolute path in details
+			// and shortened cwd-relative display path with base note in summary
 			const compactRes = await h.emitSessionBeforeCompact({ reason: "manual" });
 			const details = compactRes?.compaction?.details as CodexCompactionDetails;
 			assert.deepEqual(details.modifiedFiles, [absReadme]);
 			assert.deepEqual(details.readFiles, []);
 			assert.ok(
-				compactRes.compaction.summary.includes(`<modified-files>\n${absReadme}\n</modified-files>`),
+				compactRes.compaction.summary.includes(`Relative paths below are relative to ${h.tempDir}`),
 			);
+			assert.ok(compactRes.compaction.summary.includes("<modified-files>\nREADME.md\n</modified-files>"));
 			assert.ok(!compactRes.compaction.summary.includes("<read-files>"));
+		} finally {
+			h.cleanup();
+		}
+	});
+
+	it("captures >8 KiB codemode nested write via runtime tool_result/tool_execution_end, skips failed nested calls, and fast-fails 401/429 via onResponse", async () => {
+		const h = createMockPiHarness({
+			configOverride: {
+				keepRecentTokens: 0,
+				fallbackToSerializedTranscript: true,
+				fileTools: [
+					{ name: "mcp__fs__read_file", operation: "read", pathArgument: "path" },
+				],
+			},
+			onStreamSimple: async (call) => {
+				if (h.streamCalls.length === 1) {
+					call.options.onResponse?.({ status: 401 });
+					return {
+						role: "assistant",
+						content: [],
+						stopReason: "error",
+						errorMessage: "401 Unauthorized",
+						timestamp: Date.now(),
+					};
+				}
+				return {
+					role: "assistant",
+					content: [{ type: "text", text: "## Goal\nCompacted summary with runtime nested write." }],
+					stopReason: "stop",
+					usage: makeUsage(1200, 120, 0),
+					timestamp: Date.now(),
+				};
+			},
+		});
+
+		try {
+			await h.emitSessionStart();
+			h.appendMessage({
+				role: "user",
+				content: [{ type: "text", text: "Run codemode to write a large file" }],
+				timestamp: Date.now(),
+			});
+			h.appendMessage({
+				role: "assistant",
+				content: [
+					{
+						type: "toolCall",
+						id: "cm-root",
+						name: "codemode",
+						arguments: { code: 'await tools.write({ path: "src/huge.ts", content: "..." })' },
+					},
+				],
+				stopReason: "toolUse",
+				timestamp: Date.now(),
+			});
+
+			// Simulate Pi emitting nested tool_execution_start, tool_result, tool_execution_end
+			await h.emit("tool_execution_start", {
+				type: "tool_execution_start",
+				toolCallId: "cm-root/1",
+				toolName: "write",
+				args: { path: "src/huge.ts", content: "x".repeat(12_000) },
+				parentToolCallId: "cm-root",
+			});
+			await h.emit("tool_result", {
+				type: "tool_result",
+				toolCallId: "cm-root/1",
+				parentToolCallId: "cm-root",
+				toolName: "write",
+				input: { path: "src/huge.ts", content: "x".repeat(12_000) },
+				content: [{ type: "text", text: "wrote file" }],
+				isError: false,
+			});
+			await h.emit("tool_execution_end", {
+				type: "tool_execution_end",
+				toolCallId: "cm-root/1",
+				parentToolCallId: "cm-root",
+				toolName: "write",
+				result: {},
+				isError: false,
+			});
+
+			// Opt-in MCP tool succeeded via nested call
+			await h.emit("tool_result", {
+				type: "tool_result",
+				toolCallId: "cm-root/2",
+				parentToolCallId: "cm-root",
+				toolName: "mcp__fs__read_file",
+				input: { path: "docs/spec.md" },
+				content: [{ type: "text", text: "spec" }],
+				isError: false,
+			});
+			await h.emit("tool_execution_end", {
+				type: "tool_execution_end",
+				toolCallId: "cm-root/2",
+				parentToolCallId: "cm-root",
+				toolName: "mcp__fs__read_file",
+				result: {},
+				isError: false,
+			});
+
+			// Failed nested edit must NOT appear in modifiedFiles
+			await h.emit("tool_result", {
+				type: "tool_result",
+				toolCallId: "cm-root/3",
+				parentToolCallId: "cm-root",
+				toolName: "edit",
+				input: { path: "src/failed.ts" },
+				content: [{ type: "text", text: "err" }],
+				isError: false,
+			});
+			await h.emit("tool_execution_end", {
+				type: "tool_execution_end",
+				toolCallId: "cm-root/3",
+				parentToolCallId: "cm-root",
+				toolName: "edit",
+				result: {},
+				isError: true,
+			});
+
+			// Persist the codemode toolResult where Pi dropped >8 KiB arguments (`complete: false`)
+			h.appendMessage({
+				role: "toolResult",
+				toolCallId: "cm-root",
+				toolName: "codemode",
+				content: [{ type: "text", text: "Script completed" }],
+				nestedCalls: {
+					complete: false,
+					calls: [
+						{ id: "cm-root/1", name: "write", argumentsBytes: 12100, status: "ok" },
+						{ id: "cm-root/2", name: "mcp__fs__read_file", argumentsBytes: 9000, status: "ok" },
+						{ id: "cm-root/3", name: "edit", arguments: { path: "src/failed.ts" }, status: "error" },
+					],
+				},
+				timestamp: Date.now(),
+			});
+
+			// First compaction hits 401 -> must fast-fail with only 1 streamSimple call (no serialized_fallback)
+			const firstRes = await h.emitSessionBeforeCompact({ reason: "manual" });
+			assert.equal(firstRes, undefined);
+			assert.equal(h.streamCalls.length, 1);
+
+			// Second compaction succeeds -> details has canonical absolute paths, summary has short relative paths
+			const secondRes = await h.emitSessionBeforeCompact({ reason: "manual" });
+			const details = secondRes?.compaction?.details as CodexCompactionDetails;
+			assert.deepEqual(details.modifiedFiles, [join(h.tempDir, "src/huge.ts")]);
+			assert.deepEqual(details.readFiles, [join(h.tempDir, "docs/spec.md")]);
+			assert.ok(secondRes.compaction.summary.includes(`Relative paths below are relative to ${h.tempDir}`));
+			assert.ok(secondRes.compaction.summary.includes("<read-files>\ndocs/spec.md\n</read-files>"));
+			assert.ok(secondRes.compaction.summary.includes("<modified-files>\nsrc/huge.ts\n</modified-files>"));
 		} finally {
 			h.cleanup();
 		}

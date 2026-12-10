@@ -15,6 +15,7 @@ import type {
 	ModelCompactOverride,
 	ModelSnapshot,
 	ResolvedModelCompactConfig,
+	TrackedFileToolConfig,
 } from "./types.ts";
 
 export const DEFAULT_CODEX_COMPACT_CONFIG: CodexCompactConfig = {
@@ -34,6 +35,7 @@ export const DEFAULT_CODEX_COMPACT_CONFIG: CodexCompactConfig = {
 	fallbackToSerializedTranscript: true,
 	summaryOutputReserveTokens: 8_192,
 	showStatus: true,
+	fileTools: [],
 	modelOverrides: {},
 };
 
@@ -67,6 +69,7 @@ function describeValue(value: unknown): string {
 function cloneDefaultConfig(): CodexCompactConfig {
 	return {
 		...DEFAULT_CODEX_COMPACT_CONFIG,
+		fileTools: [],
 		modelOverrides: {},
 	};
 }
@@ -152,6 +155,88 @@ function readScope(value: unknown, warnings: string[]): AutoCompactScope {
 		`Invalid scope: expected "total" or "body_after_prefix", got ${describeValue(value)}. Using default "total".`,
 	);
 	return "total";
+}
+
+function validateFileTools(value: unknown, warnings: string[]): TrackedFileToolConfig[] {
+	if (value === undefined) return [];
+	if (!Array.isArray(value)) {
+		warnings.push(
+			`Invalid fileTools: expected an array of { name, operation, pathArgument, baseDir? }, got ${describeValue(value)}. Using [].`,
+		);
+		return [];
+	}
+
+	const byName = new Map<string, TrackedFileToolConfig>();
+	for (let i = 0; i < value.length; i++) {
+		const rawItem = value[i];
+		const label = `fileTools[${i}]`;
+		if (!isRecord(rawItem)) {
+			warnings.push(`Invalid ${label}: expected an object, got ${describeValue(rawItem)}. Ignoring this entry.`);
+			continue;
+		}
+
+		const rawName = rawItem.name;
+		if (typeof rawName !== "string" || rawName.trim().length === 0) {
+			warnings.push(`Invalid ${label}.name: expected a non-empty string, got ${describeValue(rawName)}. Ignoring this entry.`);
+			continue;
+		}
+		const name = rawName.trim();
+		if (isReservedKey(name)) {
+			warnings.push(`Invalid ${label}.name ${describeValue(name)}: reserved object key. Ignoring this entry.`);
+			continue;
+		}
+		if (name.includes("*") || name.includes("?")) {
+			warnings.push(
+				`Invalid ${label}.name ${describeValue(name)}: wildcards are not supported; specify an exact tool name. Ignoring this entry.`,
+			);
+			continue;
+		}
+
+		const operation = rawItem.operation;
+		if (operation !== "read" && operation !== "modify") {
+			warnings.push(
+				`Invalid ${label}.operation: expected "read" or "modify", got ${describeValue(operation)}. Ignoring this entry.`,
+			);
+			continue;
+		}
+
+		const rawPathArg = rawItem.pathArgument;
+		if (typeof rawPathArg !== "string" || rawPathArg.trim().length === 0) {
+			warnings.push(
+				`Invalid ${label}.pathArgument: expected a non-empty string, got ${describeValue(rawPathArg)}. Ignoring this entry.`,
+			);
+			continue;
+		}
+		const pathArgument = rawPathArg.trim();
+		if (isReservedKey(pathArgument)) {
+			warnings.push(`Invalid ${label}.pathArgument ${describeValue(pathArgument)}: reserved object key. Ignoring this entry.`);
+			continue;
+		}
+
+		let baseDir: string | undefined;
+		if (hasOwn(rawItem, "baseDir") && rawItem.baseDir !== undefined) {
+			if (typeof rawItem.baseDir !== "string" || rawItem.baseDir.trim().length === 0) {
+				warnings.push(
+					`Invalid ${label}.baseDir: expected a non-empty string, got ${describeValue(rawItem.baseDir)}. Ignoring this entry.`,
+				);
+				continue;
+			}
+			baseDir = rawItem.baseDir.trim();
+		}
+
+		const normalized: TrackedFileToolConfig = {
+			name,
+			operation,
+			pathArgument,
+			...(baseDir !== undefined ? { baseDir } : {}),
+		};
+		if (byName.has(name)) {
+			byName.delete(name);
+		}
+		byName.set(name, normalized);
+	}
+
+	return Array.from(byName.values());
 }
 
 function validateModelOverrides(value: unknown, warnings: string[]): Record<string, ModelCompactOverride> {
@@ -416,6 +501,9 @@ export function validateConfig(raw: unknown): { config: CodexCompactConfig; warn
 			warnings,
 		);
 	}
+	if (hasOwn(raw, "fileTools")) {
+		config.fileTools = validateFileTools(raw.fileTools, warnings);
+	}
 	if (hasOwn(raw, "modelOverrides")) {
 		config.modelOverrides = validateModelOverrides(raw.modelOverrides, warnings);
 	}
@@ -461,10 +549,46 @@ function mergeModelOverrides(base: unknown, layer: ConfigRecord): ConfigRecord {
 	return merged;
 }
 
+function mergeFileTools(base: unknown, layer: readonly unknown[]): unknown[] {
+	const merged: unknown[] = Array.isArray(base) ? [...base] : [];
+	const indexByName = new Map<string, number>();
+
+	for (let i = 0; i < merged.length; i++) {
+		const entry = merged[i];
+		if (isRecord(entry) && typeof entry.name === "string" && entry.name.trim().length > 0) {
+			indexByName.set(entry.name.trim(), i);
+		}
+	}
+
+	for (const entry of layer) {
+		if (isRecord(entry) && typeof entry.name === "string" && entry.name.trim().length > 0) {
+			const name = entry.name.trim();
+			const existingIdx = indexByName.get(name);
+			if (existingIdx !== undefined) {
+				merged[existingIdx] = entry;
+				continue;
+			}
+			indexByName.set(name, merged.length);
+		}
+		merged.push(entry);
+	}
+
+	return merged;
+}
+
 function mergeConfigLayers(base: ConfigRecord, layer: ConfigRecord): ConfigRecord {
 	const merged: ConfigRecord = { ...base };
 	for (const [key, value] of Object.entries(layer)) {
 		if (value === undefined || isReservedKey(key)) continue;
+		if (key === "fileTools") {
+			if (Array.isArray(value)) {
+				const previous = hasOwn(merged, "fileTools") ? merged.fileTools : undefined;
+				merged.fileTools = mergeFileTools(previous, value);
+			} else {
+				merged.fileTools = value;
+			}
+			continue;
+		}
 		if (key === "modelOverrides") {
 			if (isRecord(value)) {
 				const previous = hasOwn(merged, "modelOverrides") ? merged.modelOverrides : undefined;
@@ -719,7 +843,11 @@ export function resolveModelCompactConfig(
 ): ResolvedModelCompactConfig {
 	const modelKey = model ? `${model.provider}/${model.id}` : undefined;
 	const { modelOverrides, ...base } = config;
-	const resolved: ResolvedModelCompactConfig = { ...base, modelKey };
+	const resolved: ResolvedModelCompactConfig = {
+		...base,
+		fileTools: (base.fileTools ?? []).map((tool) => ({ ...tool })),
+		modelKey,
+	};
 
 	if (modelKey && hasOwn(modelOverrides, modelKey)) {
 		const override = modelOverrides[modelKey];

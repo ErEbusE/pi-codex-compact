@@ -22,6 +22,7 @@ import {
 import {
 	buildHybridRetentionPlan,
 	buildSimpleProjection,
+	extractFileOpsFromToolInvocation,
 	formatCompactionSummary,
 } from "./history-retention.ts";
 import { summarizeForCompaction } from "./summarizer.ts";
@@ -48,11 +49,14 @@ import type {
 	HybridRetentionPlan,
 	ModelLike,
 	ModelSnapshot,
+	ObservedFileOperation,
 	ProjectedEntryLike,
 	ResolvedModelCompactConfig,
 	SessionEntryLike,
+	SummaryErrorClassifiers,
 	SummaryModelRequest,
 	SummaryModelRunner,
+	SummaryModelRunnerOutput,
 	TokenUsage,
 	ToolLike,
 	WindowState,
@@ -76,6 +80,34 @@ export interface CodexCompactExtensionDeps {
 	agentDir?: string;
 	now?: () => number;
 	summarize?: typeof summarizeForCompaction;
+	errorClassifiers?: SummaryErrorClassifiers;
+}
+
+const MAX_TRACKED_NESTED_PARENTS = 2048;
+const MAX_OBSERVED_NESTED_ROOTS = 512;
+const MAX_OBSERVED_OPS_PER_ROOT = 256;
+const MAX_PARENT_CHAIN_DEPTH = 16;
+
+let cachedHostClassifiersPromise: Promise<SummaryErrorClassifiers> | null = null;
+
+/**
+ * Lazily load upstream overflow and retry classifiers from Pi's mapped
+ * `@earendil-works/pi-ai` root package. Never imports unmapped subpaths.
+ */
+function loadHostErrorClassifiers(): Promise<SummaryErrorClassifiers> {
+	if (cachedHostClassifiersPromise === null) {
+		cachedHostClassifiersPromise = import("@earendil-works/pi-ai")
+			.then((mod: any) => ({
+				...(typeof mod?.isContextOverflow === "function"
+					? { isContextOverflow: mod.isContextOverflow }
+					: {}),
+				...(typeof mod?.isRetryableAssistantError === "function"
+					? { isRetryableAssistantError: mod.isRetryableAssistantError }
+					: {}),
+			}))
+			.catch(() => ({}));
+	}
+	return cachedHostClassifiersPromise;
 }
 
 interface CompactionRunOutput {
@@ -149,7 +181,7 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 		const initialValidation = validateConfig(deps?.configOverride);
 		let rawConfig: CodexCompactConfig = deps?.configOverride
 			? initialValidation.config
-			: { ...DEFAULT_CODEX_COMPACT_CONFIG, modelOverrides: {} };
+			: { ...DEFAULT_CODEX_COMPACT_CONFIG, fileTools: [], modelOverrides: {} };
 		let configWarnings: string[] = [...initialValidation.warnings];
 		let configSources: string[] = deps?.configOverride ? ["override"] : [];
 		let windowState: WindowState = createInitialWindowState(null);
@@ -166,6 +198,66 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 		let lastStatus: ContextWindowStatus | undefined = undefined;
 		let activeCompactionToken: symbol | null = null;
 		let sessionEpoch = 0;
+
+		// Bounded per-session runtime tracking for nested tool calls (e.g. codemode >8 KiB writes).
+		const nestedParentMap = new Map<string, string>();
+		const pendingNestedOps = new Map<string, { rootCallId: string; ops: ObservedFileOperation[] }>();
+		const observedNestedOpsByRoot = new Map<string, ObservedFileOperation[]>();
+
+		function recordNestedParentLink(toolCallId: string, parentToolCallId: string): void {
+			if (!nestedParentMap.has(toolCallId) && nestedParentMap.size >= MAX_TRACKED_NESTED_PARENTS) {
+				const oldestKey = nestedParentMap.keys().next().value;
+				if (oldestKey !== undefined) nestedParentMap.delete(oldestKey);
+			}
+			nestedParentMap.set(toolCallId, parentToolCallId);
+		}
+
+		function resolveRootToolCallId(parentId: string): string {
+			let current = parentId;
+			for (let depth = 0; depth < MAX_PARENT_CHAIN_DEPTH; depth++) {
+				const next = nestedParentMap.get(current);
+				if (!next || next === current) break;
+				current = next;
+			}
+			return current;
+		}
+
+		function clearObservedNestedOps(): void {
+			nestedParentMap.clear();
+			pendingNestedOps.clear();
+			observedNestedOpsByRoot.clear();
+		}
+
+		function pruneObservedNestedOpsToBranch(branchEntries: readonly SessionEntryLike[]): void {
+			pendingNestedOps.clear();
+			if (observedNestedOpsByRoot.size === 0) return;
+			const activeToolCallIds = new Set<string>();
+			for (const entry of branchEntries) {
+				if (
+					entry.type === "message" &&
+					entry.message?.role === "toolResult" &&
+					typeof entry.message.toolCallId === "string"
+				) {
+					activeToolCallIds.add(entry.message.toolCallId);
+				}
+			}
+			for (const rootId of Array.from(observedNestedOpsByRoot.keys())) {
+				if (!activeToolCallIds.has(rootId)) {
+					observedNestedOpsByRoot.delete(rootId);
+				}
+			}
+		}
+
+		function snapshotObservedNestedOps(): Map<string, ObservedFileOperation[]> {
+			const snapshot = new Map<string, ObservedFileOperation[]>();
+			for (const [rootId, ops] of observedNestedOpsByRoot.entries()) {
+				snapshot.set(
+					rootId,
+					ops.map((op) => ({ ...op })),
+				);
+			}
+			return snapshot;
+		}
 
 		let customFooterDetected = false;
 		let customFooterRegistered = false;
@@ -545,25 +637,46 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 		}
 
 		function buildSummaryRunner(ctx: any): SummaryModelRunner {
-			return async (req: SummaryModelRequest): Promise<AssistantLikeMessage> => {
-				const stream = ctx.modelRegistry.streamSimple(
-					req.model,
-					{
-						...(req.systemPrompt !== undefined ? { systemPrompt: req.systemPrompt } : {}),
-						messages: req.messages,
-						...(req.tools !== undefined ? { tools: req.tools } : {}),
-					},
-					{
-						...(req.toolChoice !== undefined ? { toolChoice: req.toolChoice } : {}),
-						sessionId: req.sessionId,
-						cacheRetention: req.cacheRetention,
-						reasoning: req.reasoning,
-						signal: req.signal,
-					},
-				);
-				const result =
-					stream && typeof stream.result === "function" ? await stream.result() : await stream;
-				return result as AssistantLikeMessage;
+			return async (req: SummaryModelRequest): Promise<SummaryModelRunnerOutput> => {
+				const observedHttpStatuses: number[] = [];
+				try {
+					const stream = ctx.modelRegistry.streamSimple(
+						req.model,
+						{
+							...(req.systemPrompt !== undefined ? { systemPrompt: req.systemPrompt } : {}),
+							messages: req.messages,
+							...(req.tools !== undefined ? { tools: req.tools } : {}),
+						},
+						{
+							...(req.toolChoice !== undefined ? { toolChoice: req.toolChoice } : {}),
+							sessionId: req.sessionId,
+							cacheRetention: req.cacheRetention,
+							reasoning: req.reasoning,
+							signal: req.signal,
+							onResponse: (res: any) => {
+								if (typeof res?.status === "number" && Number.isFinite(res.status)) {
+									observedHttpStatuses.push(res.status);
+								}
+							},
+						},
+					);
+					const result =
+						stream && typeof stream.result === "function" ? await stream.result() : await stream;
+					const message = result as AssistantLikeMessage;
+					if (observedHttpStatuses.length > 0) {
+						return {
+							message,
+							metadata: { observedHttpStatuses },
+						};
+					}
+					return message;
+				} catch (err) {
+					if (observedHttpStatuses.length > 0 && err instanceof Error) {
+						(err as Error & { observedHttpStatuses?: number[] }).observedHttpStatuses =
+							observedHttpStatuses;
+					}
+					throw err;
+				}
 			};
 		}
 
@@ -591,13 +704,16 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 				const cap = Math.max(0, Math.floor(retentionModel.contextWindow * 0.4));
 				keepRecentTokensOverride = Math.min(retentionResolved.keepRecentTokens, cap);
 			}
+			const sessionCwd = resolveSessionCwd(args.ctx);
 			const plan =
 				args.precomputedPlan ??
 				buildHybridRetentionPlan(projection, args.branchEntries, retentionResolved, {
 					...(keepRecentTokensOverride !== undefined ? { keepRecentTokensOverride } : {}),
 					triggerPhase: args.triggerPhase,
 					targetContextWindow: retentionModel.contextWindow,
-					cwd: resolveSessionCwd(args.ctx),
+					cwd: sessionCwd,
+					fileTools: retentionResolved.fileTools,
+					observedNestedOps: snapshotObservedNestedOps(),
 				});
 
 			if (!plan) {
@@ -615,6 +731,7 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 				typeof args.ctx?.sessionManager?.getSessionId === "function"
 					? args.ctx.sessionManager.getSessionId()
 					: undefined;
+			const errorClassifiers = deps?.errorClassifiers ?? (await loadHostErrorClassifiers());
 
 			const result = await summarize({
 				model: args.targetModel,
@@ -630,9 +747,10 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 				config: resolved,
 				signal: args.signal,
 				runModel: buildSummaryRunner(args.ctx),
+				errorClassifiers,
 			});
 
-			const summary = formatCompactionSummary(result.summary, plan);
+			const summary = formatCompactionSummary(result.summary, plan, { cwd: sessionCwd });
 			const modelKey = formatModelKey(args.targetModel);
 			const details: CodexCompactionDetails = {
 				version: 1,
@@ -734,10 +852,13 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 			if (branchEntries.length === 0) {
 				return false;
 			}
+			const sessionCwd = resolveSessionCwd(ctx);
 			const plan = buildHybridRetentionPlan(projection, branchEntries, resolved, {
 				triggerPhase: "async",
 				targetContextWindow: currentModel.contextWindow,
-				cwd: resolveSessionCwd(ctx),
+				cwd: sessionCwd,
+				fileTools: resolved.fileTools,
+				observedNestedOps: snapshotObservedNestedOps(),
 			});
 			if (!plan) {
 				return false;
@@ -774,6 +895,7 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 				},
 				onDiscard: recordDiscardedAsyncUsage,
 				execute: async (signal: AbortSignal) => {
+					const errorClassifiers = deps?.errorClassifiers ?? (await loadHostErrorClassifiers());
 					const result = await summarize({
 						model: currentModel,
 						systemPrompt,
@@ -786,9 +908,12 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 						config: resolved,
 						signal,
 						runModel,
+						errorClassifiers,
 					});
 
-					const formattedSummary = formatCompactionSummary(result.summary, plan);
+					const formattedSummary = formatCompactionSummary(result.summary, plan, {
+						cwd: sessionCwd,
+					});
 					const details: CodexCompactionDetails = {
 						version: 1,
 						source: "pi-codex-compact",
@@ -836,6 +961,7 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 			syncNativeAutoCompactSetting();
 
 			asyncCompactor.cancel("session_start");
+			clearObservedNestedOps();
 			pendingDownshiftModel = null;
 			downshiftCompactionPending = false;
 			activeCompactionToken = null;
@@ -866,8 +992,77 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 			downshiftCompactionPending = false;
 
 			const branchEntries = getBranchEntries(ctx);
+			pruneObservedNestedOpsToBranch(branchEntries);
 			windowState = restoreWindowStateFromEntries(branchEntries, toModelSnapshot(ctx?.model));
 			refreshStatus(ctx);
+		});
+
+		pi.on("tool_execution_start", (event: any) => {
+			if (
+				typeof event?.toolCallId === "string" &&
+				event.toolCallId.length > 0 &&
+				typeof event?.parentToolCallId === "string" &&
+				event.parentToolCallId.length > 0
+			) {
+				recordNestedParentLink(event.toolCallId, event.parentToolCallId);
+			}
+		});
+
+		pi.on("tool_result", (event: any, ctx: any) => {
+			if (
+				typeof event?.toolCallId !== "string" ||
+				event.toolCallId.length === 0 ||
+				typeof event?.parentToolCallId !== "string" ||
+				event.parentToolCallId.length === 0
+			) {
+				return;
+			}
+			recordNestedParentLink(event.toolCallId, event.parentToolCallId);
+			if (event.isError === true) {
+				pendingNestedOps.delete(event.toolCallId);
+				return;
+			}
+			const ops = extractFileOpsFromToolInvocation(event.toolName, event.input, {
+				cwd: resolveSessionCwd(ctx),
+				fileTools: rawConfig.fileTools,
+			});
+			if (ops.length === 0) {
+				return;
+			}
+			const rootCallId = resolveRootToolCallId(event.parentToolCallId);
+			pendingNestedOps.set(event.toolCallId, {
+				rootCallId,
+				ops: ops.map((op) => ({ ...op, callId: event.toolCallId })),
+			});
+		});
+
+		pi.on("tool_execution_end", (event: any) => {
+			if (
+				typeof event?.toolCallId !== "string" ||
+				event.toolCallId.length === 0 ||
+				typeof event?.parentToolCallId !== "string" ||
+				event.parentToolCallId.length === 0
+			) {
+				return;
+			}
+			const pending = pendingNestedOps.get(event.toolCallId);
+			pendingNestedOps.delete(event.toolCallId);
+			if (!pending || event.isError === true) {
+				return;
+			}
+			let list = observedNestedOpsByRoot.get(pending.rootCallId);
+			if (!list) {
+				if (observedNestedOpsByRoot.size >= MAX_OBSERVED_NESTED_ROOTS) {
+					const oldestRoot = observedNestedOpsByRoot.keys().next().value;
+					if (oldestRoot !== undefined) observedNestedOpsByRoot.delete(oldestRoot);
+				}
+				list = [];
+				observedNestedOpsByRoot.set(pending.rootCallId, list);
+			}
+			for (const op of pending.ops) {
+				if (list.length >= MAX_OBSERVED_OPS_PER_ROOT) break;
+				list.push(op);
+			}
 		});
 
 		pi.on("model_select", (event: any, ctx: any) => {
@@ -1420,6 +1615,7 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 			stopSettingsWatcher();
 			lastSettingsSyncCtx = null;
 			asyncCompactor.cancel("shutdown");
+			clearObservedNestedOps();
 			unregisterFromCustomFooter();
 			customFooterDetected = false;
 			if (customFooterReadyUnsub) {

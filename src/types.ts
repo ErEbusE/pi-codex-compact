@@ -208,6 +208,16 @@ export interface ModelCompactOverride {
 	retainedUserMessagesMaxTokens?: number;
 }
 
+export interface TrackedFileToolConfig {
+	/** Exact tool name to track (no wildcards or suffix matching). */
+	name: string;
+	operation: "read" | "modify";
+	/** Top-level argument property name holding a path string or string[]. */
+	pathArgument: string;
+	/** Optional base directory for relative paths from this tool; defaults to execution cwd. */
+	baseDir?: string;
+}
+
 export interface CodexCompactConfig {
 	/** Master switch for the extension's automatic compaction logic. */
 	enabled: boolean;
@@ -245,6 +255,8 @@ export interface CodexCompactConfig {
 	summaryOutputReserveTokens: number;
 	/** Show compact window status in the Pi TUI status line. */
 	showStatus: boolean;
+	/** Opt-in local custom/MCP file tools to include in read/modified file tracking. */
+	fileTools: TrackedFileToolConfig[];
 	/** Per-model overrides keyed by exact "provider/modelId". */
 	modelOverrides: Record<string, ModelCompactOverride>;
 }
@@ -329,6 +341,14 @@ export interface TrackedFileOperations {
 	modifiedFiles: string[];
 }
 
+export interface ObservedFileOperation {
+	operation: "read" | "modify";
+	/** Canonical lexical absolute path resolved against execution-time cwd. */
+	path: string;
+	/** Optional nested call id (`<parentId>/<n>`) for deduplicating against persisted `nestedCalls`. */
+	callId?: string;
+}
+
 export interface RetainedUserGoal {
 	entryId: string;
 	timestamp: number;
@@ -394,7 +414,26 @@ export interface SummaryModelRequest {
 	signal?: AbortSignal;
 }
 
-export type SummaryModelRunner = (request: SummaryModelRequest) => Promise<AssistantLikeMessage>;
+export interface SummaryRunnerResponseMetadata {
+	/** HTTP status codes observed from `onResponse` across retries in chronological order. */
+	observedHttpStatuses?: number[];
+	/** Structured HTTP status directly attached to a thrown error, if available. */
+	errorHttpStatus?: number;
+}
+
+export type SummaryModelRunnerOutput =
+	| AssistantLikeMessage
+	| {
+			message: AssistantLikeMessage;
+			metadata?: SummaryRunnerResponseMetadata;
+	  };
+
+export type SummaryModelRunner = (request: SummaryModelRequest) => Promise<SummaryModelRunnerOutput>;
+
+export interface SummaryErrorClassifiers {
+	isContextOverflow?: (message: AssistantLikeMessage, contextWindow?: number) => boolean;
+	isRetryableAssistantError?: (message: AssistantLikeMessage) => boolean;
+}
 
 export interface SummarizeInput {
 	model: ModelLike;
@@ -411,6 +450,7 @@ export interface SummarizeInput {
 	config: ResolvedModelCompactConfig;
 	signal?: AbortSignal;
 	runModel: SummaryModelRunner;
+	errorClassifiers?: SummaryErrorClassifiers;
 }
 
 export interface SummarizeResult {

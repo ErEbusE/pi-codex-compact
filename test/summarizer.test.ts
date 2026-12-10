@@ -4,10 +4,13 @@ import {
 	SERIALIZED_SYSTEM_PROMPT,
 	SUMMARIZATION_PROMPT,
 	UPDATE_SUMMARIZATION_PROMPT,
+	classifyContextOverflow,
+	classifyFallbackEligibility,
 	convertAgentMessagesToLlm,
 	dropOldestMessageGroup,
 	estimateRequestOverheadTokens,
 	extractAssistantText,
+	extractCorrelatedHttpStatus,
 	isContextOverflowErrorMessage,
 	preTrimLargeToolResults,
 	serializeMessagesForFallback,
@@ -67,6 +70,7 @@ function makeConfig(overrides: Partial<ResolvedModelCompactConfig> = {}): Resolv
 		fallbackToSerializedTranscript: true,
 		summaryOutputReserveTokens: 4_000,
 		showStatus: true,
+		fileTools: [],
 		...overrides,
 	};
 }
@@ -185,6 +189,11 @@ describe("isContextOverflowErrorMessage", () => {
 			"plugin_request_too_large",
 			"my_request_too_large_error",
 			"request_too_large_v2",
+			"429 You've reached your monthly token limit. Resets in 12d 4h.",
+			"429 You've reached today's usage limit.",
+			"429 Monthly Google AI Ultra allowance reached (resets in 5h 18m). Use a Gemini API key until then.",
+			"429 gemini-4-neon is not available on the Google AI Ultra plan. Choose another model.",
+			"insufficient_quota: You exceeded your current quota",
 		];
 
 		for (const msg of nonOverflowMessages) {
@@ -1450,5 +1459,230 @@ describe("summarizeForCompaction", () => {
 		assert.equal(req.messages[0], leadingSystem);
 		assert.equal(req.messages[3], midDeltaSystem);
 		assert.equal(result.cacheReadTokens, 50_000);
+	});
+
+	it("correlates HTTP status only when consistent with final error (avoids stale retry statuses)", () => {
+		// Direct 429 with no 200 and non-transport message -> 429
+		assert.equal(
+			extractCorrelatedHttpStatus("Too many requests", { observedHttpStatuses: [429] }),
+			429,
+		);
+		// 429 -> retry -> 200 -> SSE stream error -> must NOT inherit stale 429
+		assert.equal(
+			extractCorrelatedHttpStatus("SSE stream error", { observedHttpStatuses: [429, 200] }),
+			undefined,
+		);
+		// 429 -> retry -> ECONNRESET -> must NOT inherit stale 429
+		assert.equal(
+			extractCorrelatedHttpStatus("read ECONNRESET", { observedHttpStatuses: [429] }),
+			undefined,
+		);
+		// Explicit 413 prefix -> 413
+		assert.equal(
+			extractCorrelatedHttpStatus("413 Payload Too Large", { observedHttpStatuses: [413] }),
+			413,
+		);
+	});
+
+	it("fast-fails 401/403/404, non-retryable 429 quota, 5xx, and HTTP-200 SSE quota without firing serialized_fallback", async () => {
+		const activeMessages: AgentLikeMessage[] = [userMsg("Turn 1", 1), assistantTextMsg("Reply 1", { timestamp: 2 })];
+
+		const fastFailCases: Array<{
+			label: string;
+			errorMessage: string;
+			observedHttpStatuses?: number[];
+			isRetryable?: boolean;
+		}> = [
+			{ label: "401 auth", errorMessage: "401 Unauthorized", observedHttpStatuses: [401] },
+			{ label: "403 forbidden", errorMessage: "403 Forbidden", observedHttpStatuses: [403] },
+			{ label: "404 missing model", errorMessage: "404 model not found", observedHttpStatuses: [404] },
+			{
+				label: "429 non-retryable Google AI Ultra allowance",
+				errorMessage: "429 You've reached your monthly Google AI Ultra allowance in third-party apps.",
+				observedHttpStatuses: [429],
+				isRetryable: false,
+			},
+			{
+				label: "503 server error",
+				errorMessage: "503 Service Unavailable",
+				observedHttpStatuses: [503],
+			},
+			{
+				label: "200 SSE quota error",
+				errorMessage: "Monthly Google AI Ultra allowance reached (resets in 5h).",
+				observedHttpStatuses: [200],
+			},
+		];
+
+		for (const testCase of fastFailCases) {
+			let calls = 0;
+			await assert.rejects(
+				() =>
+					summarizeForCompaction({
+						model: BASE_MODEL,
+						activeMessages,
+						messagesToSummarize: activeMessages,
+						config: makeConfig({ fallbackToSerializedTranscript: true }),
+						errorClassifiers:
+							testCase.isRetryable !== undefined
+								? { isRetryableAssistantError: () => testCase.isRetryable! }
+								: undefined,
+						runModel: async () => {
+							calls++;
+							return {
+								message: {
+									role: "assistant",
+									content: [],
+									stopReason: "error",
+									errorMessage: testCase.errorMessage,
+									timestamp: Date.now(),
+								},
+								metadata: testCase.observedHttpStatuses
+									? { observedHttpStatuses: testCase.observedHttpStatuses }
+									: undefined,
+							};
+						},
+					}),
+				new RegExp(testCase.errorMessage.slice(0, 12).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")),
+				`Expected fast-fail for ${testCase.label}`,
+			);
+			assert.equal(calls, 1, `Expected exactly 1 call (no fallback) for ${testCase.label}`);
+		}
+	});
+
+	it("allows serialized_fallback on transient TPM 429 and on 413 payload overflow", async () => {
+		const activeMessages: AgentLikeMessage[] = [userMsg("Turn 1", 1), assistantTextMsg("Reply 1", { timestamp: 2 })];
+
+		for (const scenario of [
+			{
+				errorMessage: "429 rate limit exceeded: tokens per minute (TPM)",
+				statuses: [429],
+				retryable: true,
+			},
+			{
+				errorMessage: "413 Request Entity Too Large",
+				statuses: [413],
+				retryable: false,
+			},
+		]) {
+			let calls = 0;
+			const result = await summarizeForCompaction({
+				model: BASE_MODEL,
+				activeMessages,
+				messagesToSummarize: activeMessages,
+				config: makeConfig({ fallbackToSerializedTranscript: true }),
+				errorClassifiers: {
+					isRetryableAssistantError: () => scenario.retryable,
+				},
+				runModel: async () => {
+					calls++;
+					if (calls === 1) {
+						return {
+							message: {
+								role: "assistant",
+								content: [],
+								stopReason: "error",
+								errorMessage: scenario.errorMessage,
+								timestamp: Date.now(),
+							},
+							metadata: { observedHttpStatuses: scenario.statuses },
+						};
+					}
+					return assistantTextMsg("## Goal\nRecovered via fallback");
+				},
+			});
+			assert.equal(calls, 2);
+			assert.equal(result.strategy, "serialized_fallback");
+		}
+	});
+
+	it("delegates to upstream isContextOverflow for length+0 and silent stop overflow, and guards missing usage", async () => {
+		const activeMessages: AgentLikeMessage[] = [
+			userMsg("Turn 1", 1),
+			assistantTextMsg("Reply 1", { timestamp: 2 }),
+			userMsg("Turn 2", 3),
+			assistantTextMsg("Reply 2", { timestamp: 4 }),
+		];
+
+		// Missing usage must not cause upstream classifier to throw
+		const seenUsages: Array<unknown> = [];
+		const overflowNoUsage = classifyContextOverflow(
+			{ role: "assistant", content: [], stopReason: "error", errorMessage: "prompt is too long", timestamp: 1 },
+			200_000,
+			undefined,
+			{
+				isContextOverflow: (msg) => {
+					seenUsages.push(msg.usage);
+					// Access msg.usage.input like upstream pi-ai does
+					return msg.usage!.input >= 0 && /prompt is too long/i.test(msg.errorMessage ?? "");
+				},
+			},
+		);
+		assert.equal(overflowNoUsage, true);
+		assert.ok(seenUsages[0] !== undefined);
+
+		// stopReason: "stop" with silent overflow (input + cacheRead > contextWindow) triggers fallback
+		let silentCalls = 0;
+		const silentResult = await summarizeForCompaction({
+			model: { ...BASE_MODEL, contextWindow: 100_000 },
+			activeMessages,
+			messagesToSummarize: activeMessages,
+			config: makeConfig({ fallbackToSerializedTranscript: true }),
+			runModel: async () => {
+				silentCalls++;
+				if (silentCalls === 1) {
+					return assistantTextMsg("## Goal\nPotentially truncated silent overflow", {
+						stopReason: "stop",
+						usage: {
+							input: 90_000,
+							output: 120,
+							cacheRead: 20_000,
+							cacheWrite: 0,
+							totalTokens: 110_120,
+						},
+					});
+				}
+				return assistantTextMsg("## Goal\nClean fallback summary");
+			},
+		});
+		assert.equal(silentCalls, 2);
+		assert.equal(silentResult.strategy, "serialized_fallback");
+
+		// stopReason: "length" with output === 0 and input filling window drops oldest group when fallback disabled
+		let lengthCalls = 0;
+		const lengthResult = await summarizeForCompaction({
+			model: { ...BASE_MODEL, contextWindow: 100_000 },
+			activeMessages,
+			messagesToSummarize: activeMessages,
+			config: makeConfig({ fallbackToSerializedTranscript: false, maxOverflowDropRetries: 2 }),
+			runModel: async () => {
+				lengthCalls++;
+				if (lengthCalls === 1) {
+					return assistantTextMsg("", {
+						stopReason: "length",
+						usage: {
+							input: 99_500,
+							output: 0,
+							cacheRead: 0,
+							cacheWrite: 0,
+							totalTokens: 99_500,
+						},
+					});
+				}
+				return assistantTextMsg("## Goal\nRecovered after dropping oldest group");
+			},
+		});
+		assert.equal(lengthCalls, 2);
+		assert.equal(lengthResult.droppedOldestGroups, 1);
+
+		// Verify classifyFallbackEligibility returns expected reasons
+		assert.equal(
+			classifyFallbackEligibility(
+				{ role: "assistant", content: [], stopReason: "error", errorMessage: "404 Not Found", timestamp: 1 },
+				{ observedHttpStatuses: [404] },
+				false,
+			).allowFallback,
+			false,
+		);
 	});
 });

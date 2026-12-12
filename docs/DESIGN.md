@@ -2,8 +2,8 @@
 
 > - **Project**: `pi-codex-compact`（codename: **ORION**）
 > - **Status**: Active（活架构与契约规范）
-> - **Synced-Baseline**: `HEAD`（2026-12-11，Pi v1.9.0 对齐强化）
-> - **Target-Runtime**: Pi v1.9.0 / Node `>=22`（原生 Type-Stripping，当前验证环境 Node 26）
+> - **Synced-Baseline**: `d3ee973`（2026-12-12，Pi v1.10.0 兼容性核验通过）
+> - **Target-Runtime**: Pi v1.10.0 / Node `>=22`（原生 Type-Stripping，当前验证环境 Node 26）
 > - **SSOT-Pointers**: 类型契约见 `src/types.ts`；默认配置见 `src/config.ts`；用户配置与命令说明见 `README.md`
 > - **Owner**: Main Session（Architect / Integrator）
 

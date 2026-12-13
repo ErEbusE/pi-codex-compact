@@ -9,7 +9,7 @@
 ## 核心特性
 
 - **同前缀缓存友好总结（Same-Prefix Cache-Friendly Summarization）**
-  总结时保留原系统提示、工具定义与完整对话前缀，只在末尾追加结构化总结指令，并设置 `toolChoice: "none"`，尽量命中服务端 KV Cache。
+  总结时保留原系统提示、工具定义与完整对话前缀，只在末尾追加结构化总结指令，仅当模型实际返回工具调用时才尝试 `toolChoice: "none"`，尽量命中服务端 KV Cache。
 - **双层防超窗退化与分层错误分类（Pre-trim + Overflow Recovery + Layered Error Classification）**
   接近窗口上限时优先把超大的 `toolResult` 替换为占位文本；通过 `onResponse` 关联 HTTP 状态码并运行时懒加载 Pi 宿主 `@earendil-works/pi-ai` 的错误分类器（`isContextOverflow` / `isRetryableAssistantError`），对上下文溢出（含 `413` / 静默 `stop` 溢出 / `length+0`）触发序列化 transcript 兜底或成组去头重试，对 `401/402/403/404`、非可重试 `429` 配额耗尽、HTTP-200 SSE 配额错误与 `5xx` 直接快速失败，避免无意义的重复扣费请求。
 - **异步预压缩 + Live Suffix 原子安装（Speculative Async Compaction）**
@@ -22,7 +22,7 @@
 - **混合保留策略（Hybrid Retention）**
   最近 `keepRecentTokens` 的完整交互后缀保持原样；被压缩区间内的用户原话以 `<retained-user-goals>` 块保留；同时通过运行时嵌套调用事件（`tool_execution_start` / `tool_result` / `tool_execution_end`）与持久化的 `nestedCalls` 确定性累积追踪 `<read-files>` 与 `<modified-files>`（内部存储 canonical 绝对路径去重，摘要输出时对 `cwd` 内文件展示相对路径并附单行基准目录说明，并支持通过 `fileTools` 显式接入自定义本地 / MCP 文件工具）。
 - **Pi 原生兼容**
-  不在 `context` 钩子中篡改消息列表，避免额外的 Prompt Cache 失效，也让状态栏的 token 估算保持准确。
+  使用 Pi 原生会话投影、`context_edit` 和 `compaction`，不修改原始消息。折叠和摘要会改变模型输入，可能引起缓存重建。
 
 ## 安装
 
@@ -39,6 +39,48 @@ pi install .
 ```
 
 需要 Node.js 22+；推荐 Node.js 26+，可直接利用原生 TypeScript type-stripping 运行 `.ts` 源码。
+
+## ORION 工作记忆（可选）
+
+先临时试用，无需改动全局设置：
+
+```bash
+PI_CODEX_COMPACT_MEMORY_MODE=collaborative pi -e ./src/index.ts
+```
+
+已经安装扩展时省略 `-e ./src/index.ts`。也可在下方配置文件里设置 `"memoryMode": "collaborative"`，重载后用 `/codex-compact status` 查看模式。
+
+| 模式 | 资源提示 | 模型工具 | 自动策略 |
+|---|---|---|---|
+| `automatic`（默认） | 无 | 无 | 按阈值准备与提交摘要 |
+| `meter` | 有 | 无 | 同上，便于对照 |
+| `collaborative` | 有 | 有 | 触发时优先批量折叠已消费的旧工具结果，再视需要摘要 |
+| `autonomous` | 有 | 有 | 关闭 ORION 常规软阈值与预计算，保留硬顶、降窗和 Pi 自身的阈值/溢出保护 |
+
+资源行仅追加到本次请求尾部的用户消息或工具结果，不创建新回合，不写入会话。例如：
+
+```text
+[ORION ctx ~84200/128000 (66%) | free ~43800 | tools ~46000 | reclaimable ~18000]
+```
+
+`free` 是到模型窗口上限的估算余量，不是距自动压缩阈值的距离。`reclaimable` 是当前所有可折叠结果扣除替换标记后的估算净 token 数，可能需要多批折叠；不计管理操作与缓存重建成本，也不代表这些内容不再有用。窗口充裕、收益很小时不必调用记忆工具。
+
+模型通过 `orion_memory` 直接调用以下操作，不需要额外斜杠命令：
+
+```jsonl
+{"action":"inspect"}
+{"action":"fold","ids":["<inspect 返回的 foldable ID>"]}
+{"action":"recall","id":"<folded ID>","offset":0}
+{"action":"checkpoint","focus":"保留解析器的兼容性约束和仍失败的测试"}
+{"action":"checkpoint","memory":"用户要求保持旧格式。已修复转义，下一步验证 EOF；不能改公共接口。"}
+```
+
+- `inspect` 每页最多 24 项，优先列出可折叠结果，按预计净节省量降序排列；已折叠项显示原始大小。另列距今多少次助手回复以及简短来源，如 `codemode: read src/index.ts:50; bash npm test`。嵌套调用最多列 3 个，`!` 表示未成功，`partial` 表示记录不完整。来源是调用线索，不是结果摘要。
+- `recall` 按字符分页，每页最多 6000 字符，取回会话中实际保存的工具文本，不能恢复上游已截断的内容。只允许读取本分支由 ORION 折叠、之后未被其他编辑覆盖的结果。
+- `fold` 一次最多 16 项，仅支持已有后续助手响应、未编辑过的成功纯文本结果，不折叠记忆工具自身。只替换投影，不删原始记录或调用模型。禁用扩展不会撤销已提交的折叠；需要取回时请重新启用或浏览原会话。
+- `checkpoint` 的 `focus` 与 `memory` 二选一。前者付费请求摘要；后者由当前模型直接写完整交接内容，**会替换旧摘要**，应包括仍适用的历史约束。两者都附加程序提取的用户锚点和文件记录，保护待消费工具组。
+- `fold` / `checkpoint` 要单独调用；工具返回的是申请，不是提交确认。分支变化、其他扩展已有上下文草稿、预算不够或摘要无净收益会阻止提交。显式折叠结果位于请求末尾时，下一条资源提示会给出分支核验结果，如 `Fold verified: 2/2.`，无需例行轮询。缺少确认或需查明细时可用 `inspect`。`auto off` 只停自动操作，不禁止模型显式请求；要禁用模型控制，选 `automatic` 或 `meter`。
+- 不向第三方分类服务发送消息。对紧跟助手提问的短回复保留原话和带归属的提问摘录，这是启发式规则，不是授权判定。
 
 ## 配置
 
@@ -97,6 +139,7 @@ pi install .
 | `autoCompactPercent` | `90` | 自动压缩窗口比例 |
 | `hardWindowPercent` | `95` | 硬性强制压缩比例，必须 ≥ `autoCompactPercent` |
 | `postTurnPercent` | `80` | 回合结束空闲预压缩阈值，`0` 表示禁用 |
+| `memoryMode` | `automatic` | ORION 工作记忆模式，见上文 |
 | `asyncEnabled` | `true` | 是否启用后台异步预压缩 |
 | `asyncThresholdPercent` | `75` | 启动后台预压缩的窗口比例 |
 | `modelDownshiftEnabled` | `true` | 切到更小窗口模型前是否预压缩 |
@@ -106,7 +149,7 @@ pi install .
 | `preTrimToolResultMaxChars` | `8000` | 事前裁剪超大工具结果的字符阈值 |
 | `maxOverflowDropRetries` | `8` | 总结请求上下文溢出时的最大去头重试次数 |
 | `fallbackToSerializedTranscript` | `true` | 同前缀请求失败时是否回退到序列化 transcript |
-| `summaryOutputReserveTokens` | `8192` | 为摘要输出预留的 token |
+| `summaryOutputReserveTokens` | `8192` | 摘要预留及请求输出上限（正数时还受模型上限和半窗口限制） |
 | `showStatus` | `true` | 是否在 TUI 状态栏显示压缩状态 |
 | `fileTools` | `[]` | 可选的自定义本地 / MCP 文件工具精确白名单（`name` / `operation` / `pathArgument` / 可选 `baseDir`） |
 
@@ -123,6 +166,7 @@ pi install .
 | `PI_CODEX_COMPACT_PERCENT` | `autoCompactPercent` |
 | `PI_CODEX_COMPACT_TOKEN_LIMIT` | `autoCompactTokenLimit` |
 | `PI_CODEX_COMPACT_POST_TURN_PERCENT` | `postTurnPercent` |
+| `PI_CODEX_COMPACT_MEMORY_MODE` | `memoryMode` |
 | `PI_CODEX_COMPACT_ASYNC` | `asyncEnabled`（`0/1/true/false`） |
 | `PI_CODEX_COMPACT_ASYNC_PERCENT` | `asyncThresholdPercent` |
 | `PI_CODEX_COMPACT_KEEP_RECENT_TOKENS` | `keepRecentTokens` |
@@ -175,7 +219,9 @@ pi install .
 
 ```bash
 npm test          # node --test test/*.test.ts
-npm run smoke     # 在真实 pi -e ./src/index.ts 进程中验证扩展加载
+npm run smoke     # 真实 Pi CLI 与模型请求，会产生调用费用
+# 可选：真实 Pi 1.10.0 投影与草稿提交，离线、无模型请求
+ORION_PI_ROOT="/path/to/pi-coding-agent" node --test test/working-memory.test.ts
 ```
 
 单元测试只依赖 Node 内置的 `node:test` 与 `node:assert/strict`，可在普通 Node 进程中直接运行。

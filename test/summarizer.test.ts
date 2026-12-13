@@ -600,7 +600,7 @@ describe("preTrimLargeToolResults", () => {
 			},
 		]);
 		// Original array not mutated
-		assert.equal((msgs[3] as ToolResultLikeMessage).content[0].text, "B".repeat(4_000));
+		assert.equal(((msgs[3] as ToolResultLikeMessage).content[0] as { text: string }).text, "B".repeat(4_000));
 	});
 
 	it("accounts for tools + instructionText overhead tokens and never replaces a short toolResult with a longer placeholder", () => {
@@ -651,7 +651,7 @@ describe("preTrimLargeToolResults", () => {
 		assert.equal(withNumericOverhead.messages[2], equalPlaceholderResult);
 		// Large tool result IS replaced.
 		assert.equal(
-			(withNumericOverhead.messages[3] as ToolResultLikeMessage).content[0].text,
+			((withNumericOverhead.messages[3] as ToolResultLikeMessage).content[0] as { text: string }).text,
 			"[Tool output omitted during compaction to fit context window]",
 		);
 
@@ -968,7 +968,7 @@ describe("summarizeForCompaction", () => {
 		assert.equal(capturedRequests.length, 1);
 		const sentToolResult = capturedRequests[0].messages[2] as ToolResultLikeMessage;
 		assert.equal(
-			sentToolResult.content[0].text,
+			(sentToolResult.content[0] as { text: string }).text,
 			"[Tool output omitted during compaction to fit context window]",
 		);
 	});

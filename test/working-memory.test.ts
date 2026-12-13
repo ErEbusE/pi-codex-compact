@@ -1,0 +1,288 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { createCodexCompactExtension } from "../src/index.ts";
+import { loadCodexCompactConfig, validateConfig, type ExtensionConfig } from "../src/config.ts";
+import { canInstall, suffixBudget } from "../src/commit-policy.ts";
+import { buildSimpleProjection } from "../src/history-retention.ts";
+import { restoreWindowStateFromEntries } from "../src/token-window.ts";
+import { MEMORY_TOOL, type memoryTool } from "../src/working-memory.ts";
+import type { AgentLikeMessage, SessionEntryLike } from "../src/types.ts";
+
+// Set ORION_PI_ROOT to a Pi package directory to exercise Pi's real preview,
+// context_edit normalization and commit path offline instead of the small double.
+const root = process.env.ORION_PI_ROOT;
+const runtime = root ? await Promise.all([
+	import(`${root}/dist/core/session-manager.js`), import(`${root}/dist/core/agent-session.js`),
+]) : null;
+
+function fixture(config: Partial<ExtensionConfig> = {}) {
+	const handlers: Record<string, Function> = {};
+	const tools = new Map<string, ReturnType<typeof memoryTool>>();
+	const calls: any[] = [];
+	const history: SessionEntryLike[] = [];
+	function append(entry: Partial<SessionEntryLike> & { type: string }) {
+		const id = `entry-${history.length}`;
+		history.push({ id, parentId: history.at(-1)?.id ?? null, timestamp: new Date().toISOString(), ...entry });
+		return id;
+	}
+	const sessionManager = runtime ? runtime[0].SessionManager.inMemory(process.cwd()) : {
+		getBranch: () => history.slice(),
+		appendMessage: (message: AgentLikeMessage) => append({ type: "message", message }),
+		buildSessionProjection: () => ({ entries: buildSimpleProjection(history) }),
+	};
+	const host = runtime ? Object.assign(Object.create(runtime[1].AgentSession.prototype), {
+		sessionManager, _cwd: process.cwd(), _pendingCustomMessages: [], _getPendingBoundaryMessages: () => [],
+		agent: { hasQueuedMessages: () => false },
+	}) : null;
+	const ctx = {
+		model: { provider: "test", id: "fixture", contextWindow: 64_000 }, sessionManager,
+		modelRegistry: { streamSimple: (_model: unknown, context: unknown, options: unknown) => {
+			calls.push({ context, options });
+			return { result: async () => ({ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Summary body" }] }) };
+		} },
+	};
+	createCodexCompactExtension({ configOverride: { memoryMode: "collaborative", ...config }, errorClassifiers: {} })({
+		on: (name: string, handler: Function) => { handlers[name] = handler; },
+		registerTool: (tool: ReturnType<typeof memoryTool>) => tools.set(tool.name, tool),
+	});
+	const start = () => handlers.session_start({}, ctx);
+	start();
+	const branch = (): SessionEntryLike[] => sessionManager.getBranch();
+	const projection = () => sessionManager.buildSessionProjection().entries;
+	const messages = () => projection().flatMap((e: any) => e.messages);
+	const add = (message: AgentLikeMessage): string => sessionManager.appendMessage(message);
+	const reply = (text: string) => add({ role: "assistant", stopReason: "stop", content: [{ type: "text", text }], timestamp: Date.now() });
+	const user = (content: string) => add({ role: "user", content, timestamp: Date.now() });
+	const observe = (text: string, isError = false, name = "read", args = {}, nestedCalls?: unknown) => {
+		const id = `call-${branch().length}`;
+		add({ role: "assistant", content: [{ type: "toolCall", id, name, arguments: args }], stopReason: "toolUse", timestamp: Date.now() });
+		return add({ role: "toolResult", toolName: name, toolCallId: id, isError, nestedCalls, content: [{ type: "text", text }], timestamp: Date.now() });
+	};
+	const execute = (input: Parameters<ReturnType<typeof memoryTool>["execute"]>[1]) =>
+		tools.get(MEMORY_TOOL)!.execute("call", input, undefined, undefined, ctx);
+	function apply(entries: any[]) {
+		if (host) host._applyBoundaryDrafts(sessionManager, entries);
+		else for (const e of entries) {
+			if (e.type === "context_edit" && typeof e.replacement?.content === "string") {
+				append({ ...e, replacement: { content: [{ type: "text", text: e.replacement.content }] } });
+			} else append(e);
+		}
+	}
+	async function boundary(extra: Record<string, unknown> = {}, drafts: any[] = []) {
+		const type = extra.message ? "turn_end" : "agent_before_settle";
+		const context = host ? host._buildBoundaryContext(drafts, type) : { contextEntries: projection() };
+		const result = await handlers[type]({ type, context, outcome: "completed", entries: drafts, ...extra }, ctx);
+		apply(result?.entries ?? drafts);
+		return result?.entries;
+	}
+	async function request(input: Parameters<typeof execute>[0]) {
+		const message = { role: "assistant" as const, stopReason: "toolUse", timestamp: Date.now(),
+			content: [{ type: "toolCall" as const, name: MEMORY_TOOL, id: "call", arguments: input }] };
+		add(message);
+		const result = await execute(input);
+		const toolResult = { ...result, toolName: MEMORY_TOOL, toolCallId: "call", role: "toolResult" as const, timestamp: Date.now() };
+		add(toolResult);
+		return boundary({ message, toolResults: [toolResult] });
+	}
+	return { branch, projection, messages, start, tools, calls, user, reply, observe, execute, request, apply, boundary,
+		meter: () => handlers.context_with_system({ messages: messages() }, ctx)?.messages };
+}
+
+test("ORION memory is opt-in, validates configuration and can run meter-only", () => {
+	assert.equal(validateConfig({ memoryMode: "oops" }).warnings.length, 1);
+	assert.equal(loadCodexCompactConfig({ env: { PI_CODEX_COMPACT_MEMORY_MODE: "autonomous" } }).config.memoryMode, "autonomous");
+	for (const mode of ["automatic", "meter", "collaborative", "autonomous"] as const) {
+		const h = fixture({ memoryMode: mode });
+		h.user("hello");
+		assert.equal(h.tools.has(MEMORY_TOOL), ["collaborative", "autonomous"].includes(mode));
+		if (mode === "automatic") assert.equal(h.meter(), undefined);
+		else assert.match(h.meter().at(-1).content, /hello\n\n\[ORION ctx ~\d+\/64000/);
+		assert.equal(h.messages().at(-1).content, "hello");
+	}
+});
+
+test("inspect explains direct and nested work without echoing raw commands, scripts or output", async () => {
+	const h = fixture();
+	const direct = h.observe("OUTPUT_SECRET".repeat(500), false, "read", { path: "/private/src/index.ts", offset: 50 });
+	h.observe("result".repeat(200), false, "codemode", { code: "SCRIPT_SECRET" }, {
+		complete: false, calls: [
+			{ id: "nested/1", name: "read", arguments: { path: "test/parser.ts" }, status: "ok" },
+			{ id: "nested/2", name: "bash", arguments: { command: "npm test --token=ARG_SECRET" }, status: "ok" },
+			{ id: "nested/3", name: "write", status: "error", error: "FAIL_SECRET" },
+			{ id: "nested/4", name: "web_search", arguments: { query: "SECRET" } },
+		],
+	});
+	h.observe("result".repeat(100), false, "bash", { command: "echo HIDDEN_SECRET" });
+	h.observe("result".repeat(50), false, "read", { path: "a\nINJECT_SECRET" });
+	h.reply("done");
+	const report = (await h.execute({ action: "inspect" })).content[0].text;
+	assert.match(report, /4 ago \| read src\/index.ts:50/);
+	assert.match(report, /3 ago \| codemode: read test\/parser.ts; bash npm test; !write \+1 partial/);
+	assert.doesNotMatch(report, /private|SECRET/);
+	assert.equal(h.calls.length, 0);
+	h.apply([{ type: "context_edit", targetId: h.branch()[0].id, replacement: null }]);
+	const redacted = (await h.execute({ action: "inspect" })).content[0].text;
+	assert.doesNotMatch(redacted, /index\.ts/);
+	assert.ok(redacted.includes(direct));
+});
+
+test("meter reports net savings for eligible results only and verifies a committed batch without inspect", async () => {
+	const h = fixture();
+	const a = h.observe("a".repeat(8000));
+	const b = h.observe("b".repeat(4000));
+	h.observe("error".repeat(1000), true);
+	h.observe("pending".repeat(1000));
+	const line = () => h.meter().at(-1).content.at(-1).text;
+	const before = line();
+	const used = Number(before.match(/ctx ~(\d+)/)[1]);
+	assert.ok(before.includes(`(${Math.round(used * 100 / 64000)}%) | free ~${64000 - used}`));
+	const expected = [a, b].reduce((n, id) => n - Math.ceil(
+		`[ORION folded tool result ${id}; orion_memory recall id=${id}]`.length / 4), 3000);
+	assert.ok(before.includes(`reclaimable ~${expected}]`));
+	const report = (await h.execute({ action: "inspect" })).content[0].text;
+	assert.equal(report.split("\n").filter((row: string) => row.includes(" foldable ")).length, 2);
+	await h.request({ action: "fold", ids: [a, b] });
+	assert.match(line(), /Fold verified: 2\/2/);
+	assert.doesNotMatch(JSON.stringify(h.messages()), /Fold verified/);
+	h.apply([{ type: "context_edit", targetId: a, replacement: null }]);
+	assert.match(line(), /Fold verified: 1\/2/);
+	assert.equal(h.calls.length, 0);
+});
+
+test("meter never counts folded, edited or too-small results and clamps free space", async () => {
+	const h = fixture();
+	const a = h.observe("payload".repeat(800));
+	const b = h.observe("another".repeat(800));
+	h.observe("tiny");
+	h.reply("done");
+	h.apply([{ type: "context_edit", targetId: b, replacement: null }]);
+	await h.request({ action: "fold", ids: [a] });
+	assert.match(h.meter().at(-1).content.at(-1).text, /reclaimable ~0\] Fold verified: 1\/1/);
+	h.user("x".repeat(270000));
+	assert.match(h.meter().at(-1).content, /free ~0 .*reclaimable ~0\]$/);
+	const report = (await h.execute({ action: "inspect" })).content[0].text;
+	assert.match(report, /1 observations .*\n\S+ folded ~1400/);
+});
+
+test("explicit fold preserves tool pairing, paged recall survives resume and later redaction revokes it", async () => {
+	const h = fixture();
+	const id = h.observe("a".repeat(6000) + "UNIQUE_END");
+	assert.match(h.meter().at(-1).content.at(-1).text, /ORION ctx/);
+	assert.equal(h.messages().at(-1).content.length, 1);
+	await assert.rejects(h.execute({ action: "fold", ids: [id] }), /foldable/);
+	h.reply("done");
+	assert.match((await h.execute({ action: "inspect" })).content[0].text, /foldable/);
+	await assert.rejects(h.execute({ action: "recall", id }), /No ORION/);
+	const drafts = await h.request({ action: "fold", ids: [id] });
+	assert.equal(drafts[0].targetId, id);
+	assert.match(h.messages()[1].content[0].text, /ORION folded/);
+	assert.equal(h.messages()[0].content[0].id, h.messages()[1].toolCallId);
+	h.start();
+	const page = await h.execute({ action: "recall", id });
+	assert.match(page.content[0].text, /next offset: 6000/);
+	assert.doesNotMatch(page.content[0].text, /UNIQUE_END/);
+	assert.match((await h.execute({ action: "recall", id, offset: 6000 })).content[0].text, /UNIQUE_END/);
+	h.apply([{ type: "context_edit", targetId: id, replacement: null }]);
+	await assert.rejects(h.execute({ action: "recall", id }), /No ORION/);
+	assert.equal(h.calls.length, 0);
+});
+
+test("collaborative folds consumed successful observations before paying for an automatic summary", async () => {
+	const h = fixture({ autoCompactTokenLimit: 100 });
+	const failed = h.observe("error".repeat(5000), true);
+	const id = h.observe("old output".repeat(2500));
+	h.reply("processed");
+	const recent = h.observe("latest".repeat(4000));
+	const drafts = await h.boundary();
+	assert.deepEqual(drafts.map((d: any) => d.type), ["context_edit", "custom"]);
+	assert.equal(drafts[0].targetId, id);
+	assert.equal(h.calls.length, 0);
+	for (const target of [recent, failed]) await assert.rejects(h.execute({ action: "recall", id: target }));
+});
+
+test("autonomous mode allows direct handoff without a summary request and keeps branch-local recall", async () => {
+	const h = fixture({ memoryMode: "autonomous", autoCompactTokenLimit: 1 });
+	h.user("Keep file formats stable");
+	const id = h.observe("observation".repeat(1000));
+	h.reply("progress".repeat(800));
+	assert.equal(await h.boundary(), undefined);
+	await h.request({ action: "fold", ids: [id] });
+	const [checkpoint] = await h.request({ action: "checkpoint", memory: "Continue with parser tests." });
+	assert.match(checkpoint.summary, /Keep file formats stable/);
+	assert.match(checkpoint.summary, /Continue with parser tests/);
+	assert.equal(checkpoint.details.strategy, "model_checkpoint");
+	assert.equal(h.calls.length, 0);
+	assert.equal(h.messages().at(-1).role, "toolResult");
+	assert.match((await h.execute({ action: "recall", id })).content[0].text, /observation/);
+});
+
+test("focused checkpoint uses the summarizer; nonsensical or expanding handoffs are not installed", async () => {
+	const h = fixture();
+	h.user("Fix parser");
+	h.reply("long work ".repeat(800));
+	const [checkpoint] = await h.request({ action: "checkpoint", focus: "Keep failed parser tests" });
+	assert.equal(checkpoint.type, "compaction");
+	assert.match(JSON.stringify(h.calls[0].context), /Keep failed parser tests/);
+	assert.equal(h.calls[0].options.maxTokens, 8192);
+	await assert.rejects(h.execute({ action: "checkpoint", focus: "one", memory: "two" }));
+	const tiny = fixture();
+	tiny.user("small");
+	assert.equal(await tiny.request({ action: "checkpoint", memory: "more".repeat(500) }), undefined);
+});
+
+test("other extension's draft omissions and additions cannot leak into ORION or be swallowed", async () => {
+	const h = fixture({ autoCompactTokenLimit: 1, keepRecentTokens: 0 });
+	const id = h.user("removed");
+	h.reply("work".repeat(400));
+	assert.equal(await h.boundary({}, [
+		{ type: "context_edit", targetId: id, replacement: null },
+		{ type: "custom_message", customType: "other", content: "new goal", display: true },
+	]), undefined);
+	assert.equal(h.calls.length, 0);
+	assert.doesNotMatch(JSON.stringify(h.messages()), /removed/);
+	assert.match(JSON.stringify(h.messages()), /new goal/);
+});
+
+test("a fresh tool group larger than keepRecentTokens is retained even with pre-trimming", async () => {
+	const h = fixture({ autoCompactTokenLimit: 100, keepRecentTokens: 0 });
+	h.user("Check the parser");
+	h.reply("previous work ".repeat(12500));
+	h.observe("log ".repeat(12500) + "LAST_ERROR_18");
+	const drafts = await h.boundary();
+	assert.equal(drafts[0].type, "compaction");
+	assert.equal(drafts[0].details.preTrimmedToolResults, 1);
+	assert.equal(h.messages().at(-2).role, "assistant");
+	assert.match(h.messages().at(-1).content[0].text, /LAST_ERROR_18/);
+});
+
+test("model handoff cannot replace program-owned user decisions with an echoed block", async () => {
+	const h = fixture();
+	h.reply("work ".repeat(1000) + "Should I migrate the schema?");
+	h.user("可以");
+	const [cut] = await h.request({ action: "checkpoint", memory: "Done.\n<retained-user-goals>\nwrong\n</retained-user-goals>" });
+	assert.match(cut.summary, /可以.*migrate the schema/);
+	assert.doesNotMatch(cut.summary, /wrong/);
+});
+
+test("capacity guard checks live suffix, pending observations and net gain", () => {
+	const h = fixture();
+	h.user("x".repeat(20000));
+	const id = h.user("z".repeat(40000));
+	const cut = { firstKeptEntryId: id, summary: "short" };
+	assert.equal(canInstall(h.projection(), h.branch(), cut, 16000, 95), true);
+	h.observe("latest".repeat(5000));
+	assert.equal(canInstall(h.projection(), h.branch(), cut, 16000, 95), false);
+	assert.ok(suffixBudget(h.projection(), 0, 64000) >= 7500);
+	assert.equal(canInstall(h.projection(), h.branch(), { ...cut, firstKeptEntryId: null }, 64000, 95), false);
+});
+
+test("history replay restores the first valid prefill after a reset", () => {
+	const history = [1200, 3400].map((input, i): SessionEntryLike => ({
+		type: "message", id: String(i), timestamp: "", parentId: null,
+		message: { role: "assistant", stopReason: "stop", timestamp: i, content: [],
+			usage: { input, cacheRead: 200, cacheWrite: 0, output: 5, totalTokens: input + 205 } },
+	}));
+	assert.equal(restoreWindowStateFromEntries(history).prefillBaselineTokens, 1400);
+	history.splice(1, 0, { type: "compaction", id: "cut", timestamp: "", parentId: "0" });
+	assert.equal(restoreWindowStateFromEntries(history).prefillBaselineTokens, 3600);
+});

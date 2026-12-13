@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
+import { buildSimpleProjection } from "../src/history-retention.ts";
 import { createCodexCompactExtension } from "../src/index.ts";
 import { WINDOW_STATE_CUSTOM_TYPE } from "../src/token-window.ts";
 import type {
@@ -458,7 +459,7 @@ function createMockPiHarness(options: {
 				continue: false,
 				outcome: args.outcome ?? "completed",
 				context: {
-					contextEntries: [],
+					contextEntries: buildSimpleProjection(branchEntries),
 					contextMessages: [],
 					llmMessages: [],
 					pendingMessages: args.pendingMessages ?? [],
@@ -480,7 +481,7 @@ function createMockPiHarness(options: {
 				continue: false,
 				outcome: args.outcome ?? "completed",
 				context: {
-					contextEntries: [],
+					contextEntries: buildSimpleProjection(branchEntries),
 					contextMessages: [],
 					llmMessages: [],
 					pendingMessages: args.pendingMessages ?? [],
@@ -791,7 +792,9 @@ describe("pi-codex-compact extension integration", () => {
 			assert.equal(h.statusByKey.get(STATUS_KEY), "80.4%/100k (auto 0 ✓)");
 
 			// Next turn_end installs the ready candidate atomically with live suffix preserved!
-			const b2 = await h.emitTurnEnd({ message: liveAssistantMsg, canContinue: true });
+			const early = await h.emitTurnEnd({ message: liveAssistantMsg, canContinue: true });
+			assert.equal(early, undefined, "ready is not a mid-turn trigger at 80%");
+			const b2 = await h.emitAgentBeforeSettle();
 			assert.ok(b2?.entries?.length === 2);
 			const compactionDraft = b2.entries[0];
 			assert.equal(compactionDraft.type, "compaction");
@@ -1419,7 +1422,7 @@ describe("pi-codex-compact extension integration", () => {
 				parentId: h.branchEntries.at(-1)?.id ?? null,
 				timestamp: "2026-01-01T00:06:00.000Z",
 				summary: "Manual summary",
-				firstKeptEntryId: null,
+				firstKeptEntryId: "c-manual-2",
 			};
 			h.branchEntries.push(manualCompEntry);
 			await h.emitSessionCompact(manualCompEntry, "manual");
@@ -1518,11 +1521,9 @@ describe("pi-codex-compact extension integration", () => {
 			assert.doesNotMatch(comp2.summary, /<last-assistant-response>/);
 			assert.doesNotMatch(comp2.summary, /Stale echoed reply from window 1\./);
 
-			// Verify the summarizer input for Compaction #2 DID receive window 1's <last-assistant-response>
-			// in <previous-summary> so facts could be absorbed before stripping!
-			const lastCallMessages = h.streamCalls[1].context.messages as Array<{ role: string; content: unknown }>;
-			const instructionMsg = lastCallMessages[lastCallMessages.length - 1];
-			assert.match(JSON.stringify(instructionMsg.content), /Final recommendation: adopt Design 2/);
+			// Previous checkpoint stays in the cacheable transcript, not duplicated in the instruction.
+			const messages = JSON.stringify(h.streamCalls[1].context.messages);
+			assert.equal(messages.match(/Final recommendation: adopt Design 2/g)?.length, 1);
 		} finally {
 			h.cleanup();
 		}
@@ -1920,6 +1921,15 @@ describe("pi-codex-compact extension integration", () => {
 						{ id: "cm-root/3", name: "edit", arguments: { path: "src/failed.ts" }, status: "error" },
 					],
 				},
+				timestamp: Date.now(),
+			});
+
+			// A completed response consumes the tool result. Pending observations must stay verbatim.
+			h.appendMessage({
+				role: "assistant",
+				content: [{ type: "text", text: "Finished writing the file." }],
+				stopReason: "stop",
+				usage: makeUsage(8_000, 100),
 				timestamp: Date.now(),
 			});
 

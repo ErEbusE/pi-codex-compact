@@ -633,6 +633,18 @@ function isLowSignalContinuationMessage(normalized: string): boolean {
 	return LOW_SIGNAL_USER_MESSAGES.has(stripped);
 }
 
+// A brief answer may resolve a decision. Preserve the answer and attribute
+// the question instead of inferring what the user approved.
+function precedingQuestion(entries: readonly ProjectedEntryLike[], before: number): string | undefined {
+	for (let i = before - 1; i >= 0; i--) {
+		const msg = entries[i].messages.at(-1);
+		if (!msg) continue;
+		if (msg.role !== "assistant" || !isEligibleFinalAssistantMessage(msg)) return;
+		const tail = extractAssistantPlainText(msg.content).slice(-400);
+		return /[?？]/u.test(tail) ? tail : undefined;
+	}
+}
+
 export function extractRetainedUserGoals(
 	compactedEntries: readonly ProjectedEntryLike[],
 	maxTokens: number,
@@ -657,13 +669,15 @@ export function extractRetainedUserGoals(
 				continue;
 			}
 
-			const normalizedKey = normalizeUserGoalKey(text);
-			if (isLowSignalContinuationMessage(normalizedKey) || seenNormalized.has(normalizedKey)) {
+			const question = text.length <= 32 ? precedingQuestion(compactedEntries, i) : undefined;
+			const anchor = question ? `${text} [reply to prior assistant: ${JSON.stringify(question)}]` : text;
+			const normalizedKey = normalizeUserGoalKey(anchor);
+			if ((!question && isLowSignalContinuationMessage(normalizedKey)) || seenNormalized.has(normalizedKey)) {
 				continue;
 			}
 			seenNormalized.add(normalizedKey);
 
-			const estimatedTokens = Math.ceil(text.length / 4);
+			const estimatedTokens = Math.ceil(anchor.length / 4);
 			const remainingTokens = maxTokens - usedTokens;
 			if (remainingTokens <= 0) {
 				return selected.reverse();
@@ -673,7 +687,7 @@ export function extractRetainedUserGoals(
 				selected.push({
 					entryId: entry.sourceEntry.id,
 					timestamp: message.timestamp,
-					text,
+					text: anchor,
 					truncated: false,
 				});
 				usedTokens += estimatedTokens;
@@ -681,7 +695,7 @@ export function extractRetainedUserGoals(
 				if (remainingTokens >= MIN_TRUNCATION_BUDGET_TOKENS) {
 					const maxTotalChars = Math.floor(remainingTokens * 4);
 					const maxPrefixChars = Math.max(0, maxTotalChars - TRUNCATION_SUFFIX.length);
-					const prefix = text.slice(0, maxPrefixChars).trimEnd();
+					const prefix = anchor.slice(0, maxPrefixChars).trimEnd();
 					const truncatedText = prefix.length > 0 ? `${prefix}${TRUNCATION_SUFFIX}` : TRUNCATION_SUFFIX.trimStart();
 					selected.push({
 						entryId: entry.sourceEntry.id,
@@ -1044,17 +1058,6 @@ export function buildHybridRetentionPlan(
 	};
 }
 
-function hasStandaloneBlockTag(body: string, tagName: string): boolean {
-	const openRe = new RegExp(`^\\s*<${tagName}>\\s*$`, "m");
-	const closeRe = new RegExp(`^\\s*</${tagName}>\\s*$`, "m");
-	const openMatch = openRe.exec(body);
-	if (!openMatch) {
-		return false;
-	}
-	const afterOpen = body.slice(openMatch.index + openMatch[0].length);
-	return closeRe.test(afterOpen);
-}
-
 export function stripStandaloneBlockTag(body: string, tagName: string): string {
 	const openRe = new RegExp(`^\\s*<${tagName}(?:\\s+[^>]*)?>\\s*$`, "i");
 	const closeRe = new RegExp(`^\\s*</${tagName}>\\s*$`, "i");
@@ -1153,6 +1156,7 @@ export function formatCompactionSummary(
 	// <modified-files>, and any base-dir note) so consecutive compactions and cwd
 	// switches always render fresh details-backed paths and stay 100% idempotent.
 	let cleanedBody = stripStandaloneBlockTag(summaryBody.trim(), "last-assistant-response");
+	cleanedBody = stripStandaloneBlockTag(cleanedBody, "retained-user-goals");
 	cleanedBody = stripStandaloneBlockTag(cleanedBody, "read-files");
 	cleanedBody = stripStandaloneBlockTag(cleanedBody, "modified-files");
 	cleanedBody = stripFilePathsBaseNote(cleanedBody);
@@ -1160,8 +1164,7 @@ export function formatCompactionSummary(
 		sections.push(cleanedBody);
 	}
 
-	const hasRetainedGoalsBlock = hasStandaloneBlockTag(cleanedBody, "retained-user-goals");
-	if (plan.retainedUserGoals.length > 0 && !hasRetainedGoalsBlock) {
+	if (plan.retainedUserGoals.length > 0) {
 		const goalLines = plan.retainedUserGoals.map((goal) => `- ${goal.text}`);
 		sections.push(
 			[RETAINED_USER_GOALS_OPEN, ...goalLines, RETAINED_USER_GOALS_CLOSE].join("\n"),

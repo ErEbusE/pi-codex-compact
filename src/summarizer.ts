@@ -510,11 +510,11 @@ function hasSubstantiveAssistantContent(parts: readonly ContentPart[]): boolean 
 	return false;
 }
 
-function buildInstructionText(previousSummary?: string, customInstructions?: string): string {
+function buildInstructionText(previousSummary?: string, customInstructions?: string, inHistory = false): string {
 	const sections: string[] = [];
 	const trimmedPrevious = previousSummary?.trim();
 	if (trimmedPrevious) {
-		sections.push(`<previous-summary>\n${trimmedPrevious}\n</previous-summary>`);
+		if (!inHistory) sections.push(`<previous-summary>\n${trimmedPrevious}\n</previous-summary>`);
 		sections.push(UPDATE_SUMMARIZATION_PROMPT);
 	} else {
 		sections.push(SUMMARIZATION_PROMPT);
@@ -522,7 +522,7 @@ function buildInstructionText(previousSummary?: string, customInstructions?: str
 
 	const trimmedCustom = customInstructions?.trim();
 	if (trimmedCustom) {
-		sections.push(`Additional focus instructions from the user:\n${trimmedCustom}`);
+		sections.push(`Additional checkpoint focus:\n${trimmedCustom}`);
 	}
 	return sections.join("\n\n");
 }
@@ -542,7 +542,7 @@ function buildFallbackPromptText(
 
 	const trimmedCustom = customInstructions?.trim();
 	if (trimmedCustom) {
-		sections.push(`Additional focus instructions from the user:\n${trimmedCustom}`);
+		sections.push(`Additional checkpoint focus:\n${trimmedCustom}`);
 	}
 	return sections.join("\n\n");
 }
@@ -816,13 +816,7 @@ function normalizeRunnerOutput(raw: SummaryModelRunnerOutput): {
 	message: AssistantLikeMessage;
 	metadata?: SummaryRunnerResponseMetadata;
 } {
-	if (raw && typeof raw === "object" && "message" in raw && raw.message && typeof raw.message === "object") {
-		return {
-			message: raw.message,
-			metadata: raw.metadata,
-		};
-	}
-	return { message: raw as AssistantLikeMessage };
+	return "role" in raw ? { message: raw } : raw;
 }
 
 export interface ConvertAgentMessagesOptions {
@@ -1262,7 +1256,9 @@ export async function summarizeForCompaction(input: SummarizeInput): Promise<Sum
 	let droppedOldestGroups = 0;
 	let primaryError: Error | null = null;
 
-	const instructionText = buildInstructionText(input.previousSummary, input.customInstructions);
+	const previousInHistory = input.activeMessages.some(m =>
+		m.role === "compactionSummary" && m.summary === input.previousSummary);
+	const instructionText = buildInstructionText(input.previousSummary, input.customInstructions, previousInHistory);
 
 	// ------------------------------------------------------------------------
 	// Primary Path: Cache-Friendly Same-Prefix Summarization
@@ -1318,7 +1314,9 @@ export async function summarizeForCompaction(input: SummarizeInput): Promise<Sum
 
 				const instructionMessage: UserLikeMessage = {
 					role: "user",
-					content: instructionText,
+					content: previousInHistory && droppedOldestGroups > 0
+						? buildInstructionText(input.previousSummary, input.customInstructions)
+						: instructionText,
 					timestamp: Date.now(),
 				};
 

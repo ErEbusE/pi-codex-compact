@@ -18,7 +18,12 @@ import type {
 	TrackedFileToolConfig,
 } from "./types.ts";
 
-export const DEFAULT_CODEX_COMPACT_CONFIG: CodexCompactConfig = {
+// Extension policy, separate from the shared model/retention contract.
+export type MemoryMode = "automatic" | "meter" | "collaborative" | "autonomous";
+export type ExtensionConfig = CodexCompactConfig & { memoryMode: MemoryMode };
+
+export const DEFAULT_CODEX_COMPACT_CONFIG: ExtensionConfig = {
+	memoryMode: "automatic",
 	enabled: true,
 	scope: "total",
 	autoCompactPercent: 90,
@@ -66,7 +71,7 @@ function describeValue(value: unknown): string {
 	}
 }
 
-function cloneDefaultConfig(): CodexCompactConfig {
+function cloneDefaultConfig(): ExtensionConfig {
 	return {
 		...DEFAULT_CODEX_COMPACT_CONFIG,
 		fileTools: [],
@@ -349,7 +354,7 @@ function validateModelOverrides(value: unknown, warnings: string[]): Record<stri
  * Invalid fields fall back to their default value, and every correction is
  * reported as a human-readable warning. This function never throws.
  */
-export function validateConfig(raw: unknown): { config: CodexCompactConfig; warnings: string[] } {
+export function validateConfig(raw: unknown): { config: ExtensionConfig; warnings: string[] } {
 	const warnings: string[] = [];
 	const config = cloneDefaultConfig();
 
@@ -365,6 +370,14 @@ export function validateConfig(raw: unknown): { config: CodexCompactConfig; warn
 
 	if (hasOwn(raw, "enabled")) {
 		config.enabled = readBoolean(raw.enabled, "enabled", DEFAULT_CODEX_COMPACT_CONFIG.enabled, warnings);
+	}
+	if (hasOwn(raw, "memoryMode")) {
+		const mode = raw.memoryMode;
+		if (mode === "automatic" || mode === "meter" || mode === "collaborative" || mode === "autonomous") {
+			config.memoryMode = mode;
+		} else {
+			warnings.push("Invalid memoryMode: expected automatic, meter, collaborative or autonomous. Using automatic.");
+		}
 	}
 	if (hasOwn(raw, "scope")) {
 		config.scope = readScope(raw.scope, warnings);
@@ -708,9 +721,9 @@ export function loadCodexCompactConfig(
 		homeDir?: string;
 		projectTrusted?: boolean;
 		env?: Record<string, string | undefined>;
-		override?: Partial<CodexCompactConfig>;
+		override?: Partial<ExtensionConfig>;
 	} = {},
-): { config: CodexCompactConfig; warnings: string[]; sources: string[] } {
+): { config: ExtensionConfig; warnings: string[]; sources: string[] } {
 	const warnings: string[] = [];
 	const sources: string[] = [];
 	const env = options.env ?? process.env;
@@ -745,6 +758,11 @@ export function loadCodexCompactConfig(
 	const envEnabled = readEnvBoolean(env, "PI_CODEX_COMPACT_ENABLED", warnings);
 	if (envEnabled !== undefined) {
 		envLayer.enabled = envEnabled;
+		envApplied = true;
+	}
+
+	if (env.PI_CODEX_COMPACT_MEMORY_MODE?.trim()) {
+		envLayer.memoryMode = env.PI_CODEX_COMPACT_MEMORY_MODE.trim();
 		envApplied = true;
 	}
 

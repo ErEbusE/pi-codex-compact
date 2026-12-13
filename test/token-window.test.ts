@@ -287,7 +287,7 @@ test("hasUnconfirmedPostCompactionUsage mirrors Pi post-compaction unknown seman
 		usage: { input: 900, output: 100, cacheRead: 0, cacheWrite: 0, totalTokens: 1000 },
 		timestamp: 2,
 	};
-	const summaryMsg: AgentLikeMessage = { role: "compactionSummary", summary: "summary", timestamp: 3 };
+	const summaryMsg: AgentLikeMessage = { role: "compactionSummary", summary: "summary", tokensBefore: 1000, timestamp: 3 };
 	const abortedAsst: AgentLikeMessage = {
 		role: "assistant",
 		content: [{ type: "text", text: "partial" }],
@@ -408,6 +408,13 @@ test("computeContextWindowStatus supports total and body_after_prefix scopes", (
 	const underBody = computeContextWindowStatus(70_000, 100_000, bodyState, bodyConfig);
 	assert.equal(underBody.scopeTokens, 20_000);
 	assert.equal(underBody.tokenLimitReached, false);
+
+	const largePrefix = computeContextWindowStatus(85_002, 100_000, {
+		...bodyState, prefillBaselineTokens: 85_000,
+	}, { ...bodyConfig, asyncEnabled: true, asyncThresholdPercent: 75, postTurnPercent: 80 });
+	assert.equal(largePrefix.scopeTokens, 2);
+	assert.equal(largePrefix.postTurnReached, false);
+	assert.equal(largePrefix.asyncThresholdReached, false);
 
 	const overBody = computeContextWindowStatus(76_000, 100_000, bodyState, bodyConfig);
 	assert.equal(overBody.scopeTokens, 26_000);

@@ -77,6 +77,7 @@ function withTempDir(run: (root: string) => void): void {
 
 test("DEFAULT_CODEX_COMPACT_CONFIG matches the documented contract", () => {
 	assert.deepEqual(DEFAULT_CODEX_COMPACT_CONFIG, {
+		memoryMode: "automatic",
 		enabled: true,
 		scope: "total",
 		autoCompactPercent: 90,

@@ -159,14 +159,18 @@ async function main() {
 				"-e",
 				extPath,
 				...modelArgs,
-				"Remember this goal: build a fast Rust CSV parser with zero-copy slicing. Reply with ACK.",
+				// A tiny ACK alone is cheaper than a checkpoint. Include expendable context so
+				// the smoke test exercises a legitimate positive-gain compaction.
+				"Remember this goal: build a fast Rust CSV parser with zero-copy slicing. " +
+					"Reply with ACK. The following synthetic passing checks can be discarded:\n" +
+					Array.from({ length: 360 }, (_, i) => `check ${i}: pass`).join("\n"),
 			],
 			{
 				// Force post-turn compaction to fire on a tiny absolute token limit for real E2E verification
 				PI_CODEX_COMPACT_TOKEN_LIMIT: "100",
 				PI_CODEX_COMPACT_ASYNC: "false",
 				PI_CODEX_COMPACT_KEEP_RECENT_TOKENS: "0",
-				PI_CODEX_COMPACT_USER_GOALS_TOKENS: "2000",
+				PI_CODEX_COMPACT_USER_GOALS_TOKENS: "96",
 			},
 			options.timeoutSec,
 		);

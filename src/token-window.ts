@@ -151,6 +151,9 @@ export function restoreWindowStateFromEntries(
 				lastCompactionLeafId,
 				lastCompactionAt,
 			};
+		} else if (entry.type === "message" && entry.message?.role === "assistant" &&
+			entry.message.stopReason !== "aborted" && entry.message.stopReason !== "error") {
+			state = recordServerUsageBaseline(state, entry.message.usage);
 		} else if (entry.type === "compaction") {
 			latestCompactionIdx = i;
 			const rawDetailsWindow = isRecord(entry.details) ? entry.details.windowNumber : undefined;
@@ -498,14 +501,14 @@ export function computeContextWindowStatus(
 	const postTurnLimit =
 		config.postTurnPercent > 0 ? Math.floor((safeWindow * config.postTurnPercent) / 100) : null;
 	const postTurnReached =
-		postTurnLimit !== null && (tokenLimitReached || safeActiveTokens >= postTurnLimit);
+		postTurnLimit !== null && (tokenLimitReached || scopeTokens >= postTurnLimit);
 
 	const asyncThresholdLimit =
 		config.asyncEnabled && config.asyncThresholdPercent > 0
 			? Math.floor((safeWindow * config.asyncThresholdPercent) / 100)
 			: null;
 	const asyncThresholdReached =
-		asyncThresholdLimit !== null && safeActiveTokens >= asyncThresholdLimit;
+		asyncThresholdLimit !== null && scopeTokens >= asyncThresholdLimit;
 
 	const usagePercent =
 		safeWindow > 0 ? Math.round((safeActiveTokens / safeWindow) * 1000) / 10 : 0;

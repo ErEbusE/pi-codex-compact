@@ -565,7 +565,7 @@ describe("AsyncCompactor", () => {
 		});
 		await compactor.waitForPending();
 		compactor.cancel("model_select");
-		assert.deepEqual(discarded, [{ reason: "model_select", totalTokens: 120 }]);
+		assert.deepEqual([...discarded], [{ reason: "model_select", totalTokens: 120 }]);
 
 		// 2. Ready candidate taken -> must NOT trigger onDiscard
 		compactor.start({

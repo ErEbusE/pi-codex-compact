@@ -41,15 +41,6 @@ interface RecordedStreamCall {
 	};
 }
 
-function deferred<T>() {
-	let resolve!: (value: T) => void;
-	let reject!: (reason?: unknown) => void;
-	const promise = new Promise<T>((res, rej) => {
-		resolve = res;
-		reject = rej;
-	});
-	return { promise, resolve, reject };
-}
 
 function makeUsage(input: number, output = 200, cacheRead = 0): TokenUsage {
 	return {
@@ -115,7 +106,6 @@ function createMockPiHarness(options: {
 		}
 	>();
 	const branchEntries: SessionEntryLike[] = [];
-	const appendedUsages: Array<any> = [];
 	const streamCalls: RecordedStreamCall[] = [];
 	const notifications: Array<{ message: string; level: string }> = [];
 	const statusByKey = new Map<string, string | undefined>();
@@ -353,9 +343,6 @@ function createMockPiHarness(options: {
 		appendEntry(customType: string, data: unknown) {
 			appendCustomEntry(customType, data);
 		},
-		appendUsage(record: unknown) {
-			appendedUsages.push(record);
-		},
 		getActiveTools() {
 			return tools.map((t) => t.name);
 		},
@@ -384,7 +371,6 @@ function createMockPiHarness(options: {
 		tempDir,
 		commands,
 		branchEntries,
-		appendedUsages,
 		streamCalls,
 		notifications,
 		statusByKey,
@@ -627,7 +613,6 @@ describe("pi-codex-compact extension integration", () => {
 				autoCompactPercent: 90,
 				hardWindowPercent: 95,
 				keepRecentTokens: 100,
-				asyncEnabled: false,
 			},
 		});
 		try {
@@ -683,7 +668,6 @@ describe("pi-codex-compact extension integration", () => {
 				autoCompactPercent: 90,
 				bodyAfterPrefixTokenLimit: 20_000,
 				hardWindowPercent: 95,
-				asyncEnabled: false,
 				keepRecentTokens: 100,
 			},
 		});
@@ -736,83 +720,12 @@ describe("pi-codex-compact extension integration", () => {
 		}
 	});
 
-	it("4. Speculative async compaction starts at 75%, runs concurrently, and installs preserving live suffix", async () => {
-		const asyncGate = deferred<AssistantLikeMessage>();
-		const h = createMockPiHarness({
-			model: { provider: "openai", id: "gpt-5", contextWindow: 100_000 },
-			configOverride: {
-				autoCompactPercent: 90,
-				hardWindowPercent: 95,
-				asyncEnabled: true,
-				asyncThresholdPercent: 75,
-				keepRecentTokens: 0, // retain-none at snapshot time so live suffix anchor is crystal clear
-			},
-			onStreamSimple: async () => await asyncGate.promise,
-		});
-		try {
-			await h.emitSessionStart();
-
-			h.appendMessage({ role: "user", content: "Original task", timestamp: 1 });
-			const turn1Msg: AssistantLikeMessage = {
-				role: "assistant",
-				content: [{ type: "text", text: "Working on original task" }],
-				stopReason: "stop",
-				usage: makeUsage(77_000, 400),
-				timestamp: 2,
-			};
-			h.appendMessage(turn1Msg);
-
-			// Turn 1 hits 77.4% (>= 75%, < 90%) -> launches background compaction without blocking
-			const b1 = await h.emitTurnEnd({ message: turn1Msg, canContinue: true });
-			assert.equal(b1, undefined);
-			assert.equal(h.streamCalls.length, 1);
-			assert.equal(h.statusByKey.get(STATUS_KEY), "77.4%/100k (auto 0 ⟳)");
-
-			// While background compaction is running, a new turn arrives (live suffix!)
-			const liveUser = h.appendMessage({ role: "user", content: "Concurrent live turn", timestamp: 3 });
-			const liveAssistantMsg: AssistantLikeMessage = {
-				role: "assistant",
-				content: [{ type: "text", text: "Live reply during background compaction" }],
-				stopReason: "stop",
-				usage: makeUsage(80_000, 400),
-				timestamp: 4,
-			};
-			h.appendMessage(liveAssistantMsg);
-
-			// Background compaction completes now
-			asyncGate.resolve({
-				role: "assistant",
-				content: [{ type: "text", text: "## Goal\nAsync background summary" }],
-				stopReason: "stop",
-				usage: makeUsage(2000, 200, 1800),
-				timestamp: 5,
-			});
-			// Allow async promise continuation to settle
-			await new Promise((resolve) => setTimeout(resolve, 10));
-			assert.equal(h.statusByKey.get(STATUS_KEY), "80.4%/100k (auto 0 ✓)");
-
-			// Next turn_end installs the ready candidate atomically with live suffix preserved!
-			const early = await h.emitTurnEnd({ message: liveAssistantMsg, canContinue: true });
-			assert.equal(early, undefined, "ready is not a mid-turn trigger at 80%");
-			const b2 = await h.emitAgentBeforeSettle();
-			assert.ok(b2?.entries?.length === 2);
-			const compactionDraft = b2.entries[0];
-			assert.equal(compactionDraft.type, "compaction");
-			assert.equal(compactionDraft.firstKeptEntryId, liveUser.id);
-			assert.equal((compactionDraft.details as CodexCompactionDetails).asyncInstalled, true);
-			assert.equal(h.streamCalls.length, 1, "Must reuse background summary without a second LLM call");
-		} finally {
-			h.cleanup();
-		}
-	});
-
 	it("5. agent_before_settle runs post_turn compaction when idle and above postTurnPercent", async () => {
 		const h = createMockPiHarness({
 			model: { provider: "openai", id: "gpt-5", contextWindow: 100_000 },
 			configOverride: {
 				autoCompactPercent: 90,
 				postTurnPercent: 80,
-				asyncEnabled: false,
 				keepRecentTokens: 100,
 			},
 		});
@@ -905,7 +818,6 @@ describe("pi-codex-compact extension integration", () => {
 			configOverride: {
 				scope: "body_after_prefix",
 				autoCompactPercent: 90,
-				asyncEnabled: false,
 				keepRecentTokens: 100,
 			},
 		});
@@ -1105,69 +1017,6 @@ describe("pi-codex-compact extension integration", () => {
 		}
 	});
 
-	it("10. agent_before_settle discards a stale in-flight async result when session_tree fires mid-wait", async () => {
-		const asyncGate = deferred<AssistantLikeMessage>();
-		const h = createMockPiHarness({
-			model: { provider: "openai", id: "gpt-5", contextWindow: 100_000 },
-			configOverride: {
-				autoCompactPercent: 90,
-				hardWindowPercent: 95,
-				postTurnPercent: 75,
-				asyncEnabled: true,
-				asyncThresholdPercent: 75,
-				keepRecentTokens: 0,
-			},
-			onStreamSimple: async () => await asyncGate.promise,
-		});
-		try {
-			await h.emitSessionStart();
-			h.appendMessage({ role: "user", content: "Original long task", timestamp: 1 });
-			const turnMsg: AssistantLikeMessage = {
-				role: "assistant",
-				content: [{ type: "text", text: "Working on original task" }],
-				stopReason: "stop",
-				usage: makeUsage(77_000, 400),
-				timestamp: 2,
-			};
-			h.appendMessage(turnMsg);
-
-			const b1 = await h.emitTurnEnd({ message: turnMsg, canContinue: true });
-			assert.equal(b1, undefined);
-			assert.equal(h.streamCalls.length, 1);
-
-			const settlePromise = h.emitAgentBeforeSettle();
-			await Promise.resolve();
-
-			const newBranch: SessionEntryLike[] = [
-				{
-					type: "message",
-					id: "new1",
-					parentId: null,
-					timestamp: "2026-01-01T00:10:00.000Z",
-					message: { role: "user", content: "New branch", timestamp: 10 },
-				},
-			];
-			await h.emitSessionTree(newBranch);
-
-			asyncGate.resolve({
-				role: "assistant",
-				content: [{ type: "text", text: "## Goal\nStale async summary" }],
-				stopReason: "stop",
-				usage: makeUsage(1000, 100),
-				timestamp: 11,
-			});
-			const settled = await settlePromise;
-			assert.equal(settled, undefined);
-			assert.equal(
-				h.branchEntries.some((e) => e.type === "compaction"),
-				false,
-				"Stale compaction must never be installed onto the new branch",
-			);
-		} finally {
-			h.cleanup();
-		}
-	});
-
 	it("11. normalizes thinkingLevel off and omits toolChoice for tool-less requests", async () => {
 		const h = createMockPiHarness({
 			model: { provider: "openai", id: "gpt-5", contextWindow: 100_000 },
@@ -1212,9 +1061,7 @@ describe("pi-codex-compact extension integration", () => {
 			configOverride: {
 				autoCompactPercent: 70,
 				hardWindowPercent: 85,
-				asyncThresholdPercent: 55,
 				postTurnPercent: 60,
-				asyncEnabled: false,
 			},
 			events: busA,
 		});
@@ -1291,7 +1138,6 @@ describe("pi-codex-compact extension integration", () => {
 			configOverride: {
 				autoCompactPercent: 70,
 				hardWindowPercent: 85,
-				asyncEnabled: false,
 			},
 			events: busB,
 		});
@@ -1343,7 +1189,6 @@ describe("pi-codex-compact extension integration", () => {
 				postTurnPercent: 80,
 				autoCompactPercent: 90,
 				hardWindowPercent: 95,
-				asyncEnabled: false,
 				keepRecentTokens: 1_000,
 			},
 			events: bus,
@@ -1439,7 +1284,6 @@ describe("pi-codex-compact extension integration", () => {
 			configOverride: {
 				autoCompactPercent: 90,
 				postTurnPercent: 80,
-				asyncEnabled: false,
 				keepRecentTokens: 4_000,
 				retainedUserMessagesMaxTokens: 2_000,
 			},
@@ -1534,7 +1378,6 @@ describe("pi-codex-compact extension integration", () => {
 			model: { provider: "openai", id: "gpt-5", contextWindow: 100_000 },
 			configOverride: {
 				autoCompactPercent: 90,
-				asyncEnabled: false,
 				keepRecentTokens: 2_000,
 			},
 		});
@@ -1682,12 +1525,10 @@ describe("pi-codex-compact extension integration", () => {
 		}
 	});
 
-	it("canonicalizes multi-form modifiedFiles/readFiles to single absolute paths and records discarded async usage via pi.appendUsage", async () => {
+	it("canonicalizes multi-form modifiedFiles/readFiles to single absolute paths", async () => {
 		const h = createMockPiHarness({
 			model: { provider: "openrouter", id: "anthropic/claude-sonnet-4-5", contextWindow: 100_000 },
 			configOverride: {
-				asyncEnabled: true,
-				asyncThresholdPercent: 70,
 				autoCompactPercent: 90,
 				hardWindowPercent: 95,
 				postTurnPercent: 0,
@@ -1745,36 +1586,11 @@ describe("pi-codex-compact extension integration", () => {
 			};
 			h.appendMessage(recentMsg);
 
-			// Trigger background async compaction at 76% (>= 70%)
+			// Crossing 75% without a compaction trigger never pays for a speculative request.
 			await h.emitTurnEnd({ message: recentMsg, canContinue: false });
-			// Wait for background summary to complete
-			const deadline = Date.now() + 2_000;
-			while (
-				!String(h.statusByKey.get(STATUS_KEY) ?? "").includes("✓") &&
-				Date.now() < deadline
-			) {
-				await new Promise((r) => setTimeout(r, 15));
-			}
-			assert.ok(String(h.statusByKey.get(STATUS_KEY) ?? "").includes("✓"));
-			assert.equal(h.appendedUsages.length, 0);
-
-			// Switching model discards the completed async candidate -> records usage via pi.appendUsage()
-			const nextModel: ModelLike = { provider: "openai", id: "gpt-5", contextWindow: 100_000 };
-			await h.emitModelSelect(nextModel);
-
-			assert.equal(h.appendedUsages.length, 1);
-			assert.equal(h.appendedUsages[0].kind, "codex_compact_async");
-			assert.equal(h.appendedUsages[0].provider, "openrouter");
-			assert.equal(h.appendedUsages[0].model, "anthropic/claude-sonnet-4-5");
-			assert.equal(h.appendedUsages[0].note, "discarded (model_select)");
-			assert.equal(h.appendedUsages[0].usage.totalTokens, 3000);
-			assert.deepEqual(h.appendedUsages[0].usage.cost, {
-				input: 0,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				total: 0,
-			});
+			await h.emitAgentBeforeSettle({});
+			assert.equal(h.streamCalls.length, 0);
+			assert.equal(h.statusByKey.get(STATUS_KEY), "76.2%/100k (auto 0)");
 
 			// Now run manual compaction and verify deduplicated canonical absolute path in details
 			// and shortened cwd-relative display path with base note in summary

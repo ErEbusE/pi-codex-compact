@@ -38,7 +38,7 @@ function makeStatus(overrides: Partial<ContextWindowStatus> = {}): ContextWindow
 		autoCompactLimit: 90_000,
 		hardWindowLimit: 95_000,
 		postTurnLimit: 80_000,
-		asyncThresholdLimit: 75_000,
+		asyncThresholdLimit: null,
 		prefillBaselineTokens: null,
 		usagePercent: 62,
 		tokenLimitReached: false,
@@ -83,8 +83,9 @@ test("DEFAULT_CODEX_COMPACT_CONFIG matches the documented contract", () => {
 		autoCompactPercent: 90,
 		hardWindowPercent: 95,
 		postTurnPercent: 80,
-		asyncEnabled: true,
-		asyncThresholdPercent: 75,
+		foldPercent: 75,
+		asyncEnabled: false,
+		asyncThresholdPercent: 0,
 		modelDownshiftEnabled: true,
 		keepRecentTokens: 12_000,
 		retainedUserMessagesMaxTokens: 4_000,
@@ -114,8 +115,7 @@ test("validateConfig falls back field-by-field and reports warnings", () => {
 		autoCompactPercent: 0,
 		hardWindowPercent: 101,
 		postTurnPercent: -1,
-		asyncEnabled: 1,
-		asyncThresholdPercent: 200,
+		foldPercent: 200,
 		modelDownshiftEnabled: "nope",
 		keepRecentTokens: -12,
 		retainedUserMessagesMaxTokens: 1.5,
@@ -137,8 +137,7 @@ test("validateConfig falls back field-by-field and reports warnings", () => {
 		"autoCompactPercent",
 		"hardWindowPercent",
 		"postTurnPercent",
-		"asyncEnabled",
-		"asyncThresholdPercent",
+		"foldPercent",
 		"modelDownshiftEnabled",
 		"keepRecentTokens",
 		"retainedUserMessagesMaxTokens",
@@ -177,7 +176,6 @@ test("validateConfig accepts valid optional token limits and model overrides", (
 				bodyAfterPrefixTokenLimit: 12_000,
 				hardWindowPercent: 96,
 				postTurnPercent: 60,
-				asyncThresholdPercent: 70,
 				keepRecentTokens: 9_000,
 				retainedUserMessagesMaxTokens: 3_000,
 			},
@@ -193,7 +191,6 @@ test("validateConfig accepts valid optional token limits and model overrides", (
 		bodyAfterPrefixTokenLimit: 12_000,
 		hardWindowPercent: 96,
 		postTurnPercent: 60,
-		asyncThresholdPercent: 70,
 		keepRecentTokens: 9_000,
 		retainedUserMessagesMaxTokens: 3_000,
 	});
@@ -302,7 +299,7 @@ test("loadCodexCompactConfig merges global, project, env, and override layers", 
 				PI_CODEX_COMPACT_KEEP_RECENT_TOKENS: "13000",
 			},
 			override: {
-				asyncEnabled: false,
+				foldPercent: 0,
 				autoCompactPercent: 87,
 			},
 		});
@@ -313,7 +310,7 @@ test("loadCodexCompactConfig merges global, project, env, and override layers", 
 		assert.equal(result.config.scope, "body_after_prefix");
 		assert.equal(result.config.autoCompactPercent, 87);
 		assert.equal(result.config.postTurnPercent, 70);
-		assert.equal(result.config.asyncEnabled, false);
+		assert.equal(result.config.foldPercent, 0);
 		assert.equal(result.config.keepRecentTokens, 13_000);
 		assert.deepEqual(result.config.modelOverrides["provider/model-a"], {
 			keepRecentTokens: 9_000,
@@ -439,7 +436,7 @@ test("loadCodexCompactConfig applies valid environment overrides and warns on in
 			agentDir: join(root, "missing-agent"),
 			env: {
 				PI_CODEX_COMPACT_ENABLED: "maybe",
-				PI_CODEX_COMPACT_ASYNC: "0",
+				PI_CODEX_COMPACT_FOLD_PERCENT: "64",
 				PI_CODEX_COMPACT_PERCENT: "abc",
 				PI_CODEX_COMPACT_SCOPE: "bad-scope",
 				PI_CODEX_COMPACT_CACHE_FRIENDLY: "false",
@@ -450,7 +447,7 @@ test("loadCodexCompactConfig applies valid environment overrides and warns on in
 		});
 
 		assert.equal(result.config.enabled, true);
-		assert.equal(result.config.asyncEnabled, false);
+		assert.equal(result.config.foldPercent, 64);
 		assert.equal(result.config.cacheFriendlyPrefix, false);
 		assert.equal(result.config.keepRecentTokens, 20_000);
 		assert.equal(result.config.retainedUserMessagesMaxTokens, 2_500);
@@ -501,7 +498,6 @@ test("resolveModelCompactConfig re-enforces percentage invariants after override
 		...DEFAULT_CODEX_COMPACT_CONFIG,
 		autoCompactPercent: 90,
 		hardWindowPercent: 95,
-		asyncThresholdPercent: 75,
 		postTurnPercent: 80,
 		modelOverrides: {
 			"openai/gpt-5": { autoCompactPercent: 98 },
@@ -511,21 +507,19 @@ test("resolveModelCompactConfig re-enforces percentage invariants after override
 	const raised = resolveModelCompactConfig(config, { provider: "openai", id: "gpt-5" });
 	assert.equal(raised.autoCompactPercent, 98);
 	assert.equal(raised.hardWindowPercent, 98);
-	assert.equal(raised.asyncThresholdPercent, 75);
 	assert.equal(raised.postTurnPercent, 80);
 
 	const clamped = resolveModelCompactConfig(
 		{
 			...config,
 			modelOverrides: {
-				"openai/gpt-5": { autoCompactPercent: 70, hardWindowPercent: 99, asyncThresholdPercent: 99 },
+				"openai/gpt-5": { autoCompactPercent: 70, hardWindowPercent: 99 },
 			},
 		},
 		{ provider: "openai", id: "gpt-5" },
 	);
 	assert.equal(clamped.autoCompactPercent, 70);
 	assert.equal(clamped.hardWindowPercent, 99);
-	assert.equal(clamped.asyncThresholdPercent, 70);
 	assert.equal(clamped.postTurnPercent, 80);
 });
 
@@ -564,7 +558,6 @@ test("formatStatusBarText mirrors Pi native auto/manual display and hides when e
 			status: makeStatus({ usagePercent: 7.6 }),
 			contextWindow: 1_000_000,
 			windowState,
-			asyncState: "idle",
 			config,
 		}),
 		"7.6%/1.0M (auto 0)",
@@ -577,7 +570,6 @@ test("formatStatusBarText mirrors Pi native auto/manual display and hides when e
 			status: makeStatus({ usagePercent: 7.6, tokenLimitReached: true }),
 			contextWindow: 1_000_000,
 			windowState,
-			asyncState: "running",
 			config,
 		}),
 		"7.6%/1.0M (0)",
@@ -590,7 +582,6 @@ test("formatStatusBarText mirrors Pi native auto/manual display and hides when e
 			status: makeStatus({ usagePercent: 7.6, tokenLimitReached: true }),
 			contextWindow: 1_000_000,
 			windowState,
-			asyncState: "running",
 			config,
 		}),
 		undefined,
@@ -601,10 +592,9 @@ test("formatStatusBarText mirrors Pi native auto/manual display and hides when e
 			status: makeStatus({ usagePercent: 77.2 }),
 			contextWindow: 1_000_000,
 			windowState: makeWindowState({ windowNumber: 1 }),
-			asyncState: "running",
 			config,
 		}),
-		"77.2%/1.0M (auto 1 ⟳)",
+		"77.2%/1.0M (auto 1)",
 	);
 	assert.equal(
 		formatStatusBarText({
@@ -612,10 +602,9 @@ test("formatStatusBarText mirrors Pi native auto/manual display and hides when e
 			status: makeStatus({ usagePercent: 79 }),
 			contextWindow: 200_000,
 			windowState: makeWindowState({ windowNumber: 1 }),
-			asyncState: "ready",
 			config,
 		}),
-		"79.0%/200k (auto 1 ✓)",
+		"79.0%/200k (auto 1)",
 	);
 	assert.equal(
 		formatStatusBarText({
@@ -623,7 +612,6 @@ test("formatStatusBarText mirrors Pi native auto/manual display and hides when e
 			status: makeStatus({ usagePercent: 91.2, tokenLimitReached: true }),
 			contextWindow: 200_000,
 			windowState: makeWindowState({ windowNumber: 1 }),
-			asyncState: "idle",
 			config,
 		}),
 		"91.2%/200k (auto 1 !)",
@@ -634,7 +622,6 @@ test("formatStatusBarText mirrors Pi native auto/manual display and hides when e
 			status: makeStatus({ usagePercent: 96, hardLimitReached: true }),
 			contextWindow: 128_000,
 			windowState: makeWindowState({ windowNumber: 3 }),
-			asyncState: "idle",
 			config,
 		}),
 		"96.0%/128k (auto 3 !)",
@@ -648,7 +635,6 @@ test("formatStatusBarText hides output when showStatus is false and handles miss
 			status: makeStatus(),
 			contextWindow: 1_000_000,
 			windowState: makeWindowState(),
-			asyncState: "idle",
 			config: makeResolvedConfig({ showStatus: false }),
 		}),
 		undefined,
@@ -660,7 +646,6 @@ test("formatStatusBarText hides output when showStatus is false and handles miss
 				windowNumber: 2,
 				lastModel: { provider: "openai", id: "gpt-5", contextWindow: 200_000 },
 			}),
-			asyncState: "idle",
 			config: makeResolvedConfig(),
 		}),
 		"?/200k (auto 2)",
@@ -669,7 +654,6 @@ test("formatStatusBarText hides output when showStatus is false and handles miss
 		formatStatusBarText({
 			enabled: true,
 			windowState: makeWindowState({ windowNumber: 2 }),
-			asyncState: "idle",
 			config: makeResolvedConfig(),
 		}),
 		"?/? (auto 2)",
@@ -681,7 +665,6 @@ test("formatStatusBarText hides output when showStatus is false and handles miss
 			usageUnknown: true,
 			contextWindow: 1_000_000,
 			windowState: makeWindowState({ windowNumber: 1 }),
-			asyncState: "idle",
 			config: makeResolvedConfig(),
 		}),
 		"?/1.0M (auto 1)",
@@ -694,7 +677,6 @@ test("formatStatusBarText hides output when showStatus is false and handles miss
 			usageUnknown: true,
 			contextWindow: 1_000_000,
 			windowState: makeWindowState({ windowNumber: 1 }),
-			asyncState: "idle",
 			config: makeResolvedConfig(),
 		}),
 		"?/1.0M (1)",
@@ -706,7 +688,6 @@ test("formatStatusBarText hides output when showStatus is false and handles miss
 			usageUnknown: true,
 			contextWindow: 1_000_000,
 			windowState: makeWindowState({ windowNumber: 1 }),
-			asyncState: "idle",
 			config: makeResolvedConfig(),
 		}),
 		undefined,
@@ -741,14 +722,14 @@ test("resolveStatusBarColor tracks plugin effective thresholds and native fallba
 	assert.equal(
 		resolveStatusBarColor({
 			enabled: true,
-			status: makeStatus({ usagePercent: 65, asyncThresholdReached: true }),
+			status: makeStatus({ usagePercent: 65, postTurnReached: true }),
 		}),
 		"warning",
 	);
 	assert.equal(
 		resolveStatusBarColor({
 			enabled: true,
-			status: makeStatus({ usagePercent: 72, asyncThresholdLimit: 85_000, postTurnLimit: 88_000 }),
+			status: makeStatus({ usagePercent: 72, postTurnLimit: 88_000 }),
 		}),
 		"dim",
 	);
@@ -814,7 +795,6 @@ test("formatDetailedStatusReport includes extension/auto-compact state, config s
 			prefillBaselineTokens: 10_000,
 		}),
 		windowState: makeWindowState({ windowNumber: 3, prefillBaselineTokens: 10_000 }),
-		asyncState: "running",
 		modelKey: "provider/model-a",
 		pendingDownshiftFrom: "big/model",
 		warnings: ["bad field value"],
@@ -829,7 +809,6 @@ test("formatDetailedStatusReport includes extension/auto-compact state, config s
 		"Scope: total · baseline 10000",
 		"Auto limit: 90000 tokens (90%)",
 		"Hard limit: 95000 tokens (95%)",
-		"Async: running · threshold 75000 tokens (75%)",
 		"Retention: keep recent 12000 tokens · user goals 4000 tokens",
 		"Pending downshift: big/model",
 		"Config sources: ~/.pi/agent/codex-compact.json, env",
@@ -849,7 +828,6 @@ test("formatDetailedStatusReport reports defaults and none when optional details
 		autoCompactSource: "Pi /settings",
 		nativeAutoCompactEnabled: true,
 		windowState: makeWindowState(),
-		asyncState: "idle",
 		warnings: [],
 	});
 

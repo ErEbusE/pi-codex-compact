@@ -20,7 +20,7 @@ import type {
 
 // Extension policy, separate from the shared model/retention contract.
 export type MemoryMode = "automatic" | "meter" | "collaborative" | "autonomous";
-export type ExtensionConfig = CodexCompactConfig & { memoryMode: MemoryMode };
+export type ExtensionConfig = CodexCompactConfig & { memoryMode: MemoryMode; foldPercent: number };
 
 export const DEFAULT_CODEX_COMPACT_CONFIG: ExtensionConfig = {
 	memoryMode: "automatic",
@@ -29,8 +29,10 @@ export const DEFAULT_CODEX_COMPACT_CONFIG: ExtensionConfig = {
 	autoCompactPercent: 90,
 	hardWindowPercent: 95,
 	postTurnPercent: 80,
-	asyncEnabled: true,
-	asyncThresholdPercent: 75,
+	foldPercent: 75,
+	// Inert fields required by the shared contract. No background requests.
+	asyncEnabled: false,
+	asyncThresholdPercent: 0,
 	modelDownshiftEnabled: true,
 	keepRecentTokens: 12_000,
 	retainedUserMessagesMaxTokens: 4_000,
@@ -315,16 +317,6 @@ function validateModelOverrides(value: unknown, warnings: string[]): Record<stri
 			);
 			if (parsed !== undefined) override.postTurnPercent = parsed;
 		}
-		if (hasOwn(rawOverride, "asyncThresholdPercent")) {
-			const parsed = readOptionalPercentage(
-				rawOverride.asyncThresholdPercent,
-				`${labelPrefix}.asyncThresholdPercent`,
-				0,
-				100,
-				warnings,
-			);
-			if (parsed !== undefined) override.asyncThresholdPercent = parsed;
-		}
 		if (hasOwn(rawOverride, "keepRecentTokens")) {
 			const parsed = readOptionalNonNegativeInt(
 				rawOverride.keepRecentTokens,
@@ -424,23 +416,8 @@ export function validateConfig(raw: unknown): { config: ExtensionConfig; warning
 			warnings,
 		);
 	}
-	if (hasOwn(raw, "asyncEnabled")) {
-		config.asyncEnabled = readBoolean(
-			raw.asyncEnabled,
-			"asyncEnabled",
-			DEFAULT_CODEX_COMPACT_CONFIG.asyncEnabled,
-			warnings,
-		);
-	}
-	if (hasOwn(raw, "asyncThresholdPercent")) {
-		config.asyncThresholdPercent = readPercentage(
-			raw.asyncThresholdPercent,
-			"asyncThresholdPercent",
-			DEFAULT_CODEX_COMPACT_CONFIG.asyncThresholdPercent,
-			0,
-			100,
-			warnings,
-		);
+	if (hasOwn(raw, "foldPercent")) {
+		config.foldPercent = readPercentage(raw.foldPercent, "foldPercent", DEFAULT_CODEX_COMPACT_CONFIG.foldPercent, 0, 100, warnings);
 	}
 	if (hasOwn(raw, "modelDownshiftEnabled")) {
 		config.modelDownshiftEnabled = readBoolean(
@@ -797,15 +774,9 @@ export function loadCodexCompactConfig(
 		envApplied = true;
 	}
 
-	const envAsync = readEnvBoolean(env, "PI_CODEX_COMPACT_ASYNC", warnings);
-	if (envAsync !== undefined) {
-		envLayer.asyncEnabled = envAsync;
-		envApplied = true;
-	}
-
-	const envAsyncPercent = readEnvNumber(env, "PI_CODEX_COMPACT_ASYNC_PERCENT", warnings);
-	if (envAsyncPercent !== undefined) {
-		envLayer.asyncThresholdPercent = envAsyncPercent;
+	const envFoldPercent = readEnvNumber(env, "PI_CODEX_COMPACT_FOLD_PERCENT", warnings);
+	if (envFoldPercent !== undefined) {
+		envLayer.foldPercent = envFoldPercent;
 		envApplied = true;
 	}
 
@@ -877,7 +848,6 @@ export function resolveModelCompactConfig(
 	}
 
 	resolved.hardWindowPercent = Math.max(resolved.hardWindowPercent, resolved.autoCompactPercent);
-	resolved.asyncThresholdPercent = Math.min(resolved.asyncThresholdPercent, resolved.autoCompactPercent);
 	if (resolved.postTurnPercent > 0 && resolved.postTurnPercent > resolved.hardWindowPercent) {
 		resolved.postTurnPercent = resolved.hardWindowPercent;
 	}

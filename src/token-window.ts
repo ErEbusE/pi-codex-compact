@@ -503,13 +503,6 @@ export function computeContextWindowStatus(
 	const postTurnReached =
 		postTurnLimit !== null && (tokenLimitReached || scopeTokens >= postTurnLimit);
 
-	const asyncThresholdLimit =
-		config.asyncEnabled && config.asyncThresholdPercent > 0
-			? Math.floor((safeWindow * config.asyncThresholdPercent) / 100)
-			: null;
-	const asyncThresholdReached =
-		asyncThresholdLimit !== null && scopeTokens >= asyncThresholdLimit;
-
 	const usagePercent =
 		safeWindow > 0 ? Math.round((safeActiveTokens / safeWindow) * 1000) / 10 : 0;
 
@@ -519,13 +512,13 @@ export function computeContextWindowStatus(
 		autoCompactLimit,
 		hardWindowLimit,
 		postTurnLimit,
-		asyncThresholdLimit,
+		asyncThresholdLimit: null,
 		prefillBaselineTokens: windowState.prefillBaselineTokens,
 		usagePercent,
 		tokenLimitReached,
 		hardLimitReached,
 		postTurnReached,
-		asyncThresholdReached,
+		asyncThresholdReached: false,
 	};
 }
 
@@ -537,8 +530,6 @@ export function evaluateCompactionTrigger(input: TriggerEvaluationInput): Trigge
 		previousModel,
 		windowState,
 		config,
-		hasPendingAsyncCandidate,
-		hasInFlightAsync,
 		hasFollowUpWork,
 	} = input;
 
@@ -592,21 +583,6 @@ export function evaluateCompactionTrigger(input: TriggerEvaluationInput): Trigge
 		return {
 			action: "post_turn_compact",
 			reason: "post_turn_threshold_reached",
-			status,
-		};
-	}
-
-	// Priority 4: Background speculative async compaction (only ahead of sync threshold).
-	if (
-		config.asyncEnabled &&
-		!hasPendingAsyncCandidate &&
-		!hasInFlightAsync &&
-		status.asyncThresholdReached &&
-		!status.tokenLimitReached
-	) {
-		return {
-			action: "start_async",
-			reason: "async_threshold_reached",
 			status,
 		};
 	}

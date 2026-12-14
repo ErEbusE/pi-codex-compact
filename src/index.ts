@@ -11,11 +11,6 @@ import { boundaryRequest, foldDrafts, hasMemoryActions, memoryTool, meter, withM
 import type { ExtensionConfig } from "./config.ts";
 import { watch as watchFs, type FSWatcher } from "node:fs";
 import {
-	AsyncCompactor,
-	resolveAsyncInstall,
-	type DiscardedAsyncCompaction,
-} from "./async-compactor.ts";
-import {
 	DEFAULT_CODEX_COMPACT_CONFIG,
 	loadCodexCompactConfig,
 	resolveCodexCompactAgentDir,
@@ -44,7 +39,6 @@ import {
 import type {
 	AgentLikeMessage,
 	AssistantLikeMessage,
-	AsyncCompactionSnapshot,
 	CodexCompactionDetails,
 	ContextWindowStatus,
 	HybridRetentionPlan,
@@ -186,7 +180,6 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 		let configWarnings: string[] = [...initialValidation.warnings];
 		let configSources: string[] = deps?.configOverride ? ["override"] : [];
 		let windowState: WindowState = createInitialWindowState(null);
-		const asyncCompactor = new AsyncCompactor();
 		let pendingDownshiftModel: ModelLike | null = null;
 		let downshiftCompactionPending = false;
 		let runtimeEnabledOverride: boolean | null = null;
@@ -282,45 +275,6 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 			return typeof ctx?.cwd === "string" && ctx.cwd.trim().length > 0 ? ctx.cwd : undefined;
 		}
 
-		function recordDiscardedAsyncUsage(discarded: DiscardedAsyncCompaction): void {
-			if (
-				typeof pi?.appendUsage !== "function" ||
-				!discarded.usage ||
-				discarded.reason === "session_start"
-			) {
-				return;
-			}
-			const modelKey = discarded.snapshot.modelKey;
-			const slashIdx = modelKey.indexOf("/");
-			if (slashIdx <= 0 || slashIdx === modelKey.length - 1) {
-				return;
-			}
-			const provider = modelKey.slice(0, slashIdx);
-			const model = modelKey.slice(slashIdx + 1);
-			const rawUsage = discarded.usage;
-			const normalizedUsage = {
-				...rawUsage,
-				cost: rawUsage.cost ?? {
-					input: 0,
-					output: 0,
-					cacheRead: 0,
-					cacheWrite: 0,
-					total: 0,
-				},
-			};
-			try {
-				pi.appendUsage({
-					kind: "codex_compact_async",
-					provider,
-					model,
-					usage: normalizedUsage,
-					note: `discarded (${discarded.reason})`,
-				});
-			} catch {
-				// Never let optional usage accounting fail teardown or compaction transitions.
-			}
-		}
-
 		function readNativeAutoCompactEnabled(): boolean | undefined {
 			if (typeof pi?.getSettings !== "function") {
 				return undefined;
@@ -348,7 +302,6 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 			// Explicit Pi /settings change supersedes any prior session-level auto override.
 			runtimeAutoCompactOverride = null;
 			if (current === false) {
-				asyncCompactor.cancel("native_auto_compact_disabled");
 				pendingDownshiftModel = null;
 				downshiftCompactionPending = false;
 			}
@@ -645,7 +598,6 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 				usageUnknown,
 				contextWindow,
 				windowState,
-				asyncState: asyncCompactor.getVisualState(),
 				config: resolved,
 			});
 
@@ -846,53 +798,6 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 			};
 		}
 
-		function takeValidCandidate(view: MemoryView, model: ModelLike, resolved: ResolvedModelCompactConfig) {
-			const candidate = asyncCompactor.peekReadyCandidate();
-			if (!candidate) return;
-			const resolution = resolveAsyncInstall(candidate, view.branch, formatModelKey(model));
-			const result = {
-				summary: candidate.formattedSummary,
-				firstKeptEntryId: resolution.firstKeptEntryId,
-				tokensBefore: estimateActiveContextTokens(view.projection, view.branch),
-				usage: candidate.usage,
-				details: { ...candidate.details, asyncInstalled: true },
-			};
-			if (!resolution.valid || candidate.snapshot.windowNumber !== windowState.windowNumber ||
-				!canInstall(view.projection, view.branch, result, view.window, resolved.hardWindowPercent)) {
-				asyncCompactor.cancel(resolution.invalidReason ?? "candidate_budget_or_window");
-				return;
-			}
-			asyncCompactor.takeReadyCandidate();
-			return result;
-		}
-
-		function startBackgroundCompaction(ctx: any, view: MemoryView, model: ModelLike, config: ResolvedModelCompactConfig) {
-			const leaf = view.branch.at(-1);
-			if (!leaf) return;
-			const plan = planFor(ctx, view, config, "async");
-			if (!plan) return;
-			const snapshot: AsyncCompactionSnapshot = {
-				snapshotLeafId: leaf.id,
-				branchEntryIds: view.branch.map(e => e.id),
-				modelKey: formatModelKey(model),
-				windowNumber: windowState.windowNumber,
-				plan,
-			};
-			asyncCompactor.start({
-				snapshot, now,
-				onStateChange: () => refreshStatus(ctx),
-				onDiscard: recordDiscardedAsyncUsage,
-				execute: async signal => {
-					const result = await runCompactionWithModel({
-						ctx, branchEntries: view.branch, targetModel: model, triggerPhase: "async", signal,
-						precomputedProjection: view.projection, precomputedPlan: plan,
-					});
-					if (!result) throw new Error("No compactable messages");
-					return { formattedSummary: result.summary, usage: result.usage, details: result.details };
-				},
-			});
-		}
-
 		// =========================================================================
 		// Lifecycle Event Handlers
 		// =========================================================================
@@ -915,7 +820,6 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 			nativeAutoCompactInitialized = false;
 			syncNativeAutoCompactSetting();
 
-			asyncCompactor.cancel("session_start");
 			clearObservedNestedOps();
 			pendingDownshiftModel = null;
 			downshiftCompactionPending = false;
@@ -942,7 +846,6 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 
 		pi.on("session_tree", (_event: any, ctx: any) => {
 			sessionEpoch++;
-			asyncCompactor.cancel("session_tree");
 			pendingDownshiftModel = null;
 			downshiftCompactionPending = false;
 
@@ -1021,7 +924,6 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 		});
 
 		pi.on("model_select", (event: any, ctx: any) => {
-			asyncCompactor.cancel("model_select");
 
 			const prevModel = event?.previousModel as ModelLike | undefined;
 			const nextModel = (event?.model ?? ctx?.model) as ModelLike | undefined;
@@ -1102,8 +1004,8 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 					previousModel: toModelSnapshot(pendingDownshiftModel),
 					windowState,
 					config: resolved,
-					hasPendingAsyncCandidate: asyncCompactor.hasReadyCandidate(),
-					hasInFlightAsync: asyncCompactor.hasInFlight(),
+					hasPendingAsyncCandidate: false,
+					hasInFlightAsync: false,
 					hasFollowUpWork: false,
 				});
 
@@ -1136,7 +1038,6 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 
 			const autoState = getAutoCompactState();
 			if (!autoState.enabled && event?.reason === "threshold") {
-				asyncCompactor.cancel("auto_compact_disabled");
 				return { cancel: true };
 			}
 
@@ -1145,15 +1046,6 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 			const startEpoch = sessionEpoch;
 			const leaf = branchEntries.at(-1)?.id;
 			if (activeCompactionToken || event.signal?.aborted) return { cancel: true };
-			if (!event.customInstructions && !pendingDownshiftModel) {
-				const compaction = takeValidCandidate({
-					branch: branchEntries, projection, window: currentModel.contextWindow,
-				}, currentModel, resolved);
-				if (compaction) return { compaction };
-			}
-
-			asyncCompactor.cancel("session_before_compact");
-
 			const useDownshiftModel =
 				pendingDownshiftModel !== null &&
 				(downshiftCompactionPending || event?.reason !== "manual");
@@ -1230,7 +1122,6 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 			);
 			pendingDownshiftModel = null;
 			downshiftCompactionPending = false;
-			asyncCompactor.cancel("session_compact");
 
 			if (typeof pi?.appendEntry === "function") {
 				pi.appendEntry(WINDOW_STATE_CUSTOM_TYPE, windowState);
@@ -1238,7 +1129,7 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 			refreshStatus(ctx, undefined, { usageUnknown: true });
 		});
 
-		async function handleBoundary(event: any, ctx: any, phase: "mid_turn" | "post_turn", waited = false): Promise<any> {
+		async function handleBoundary(event: any, ctx: any, phase: "mid_turn" | "post_turn"): Promise<any> {
 			const epoch = sessionEpoch;
 			const model = ctx?.model as ModelLike | undefined;
 			const config = getEffectiveConfig(model);
@@ -1252,7 +1143,6 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 			// Pi previews assign temporary IDs. Never cut across another extension's
 			// pending edits or messages. Reconsider them once they have durable IDs.
 			if (entries.some((d: any) => d.type !== "custom")) {
-				asyncCompactor.cancel("boundary_drafts");
 				refreshStatus(ctx);
 				return;
 			}
@@ -1267,15 +1157,15 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 			}
 
 			const branch = getBranchEntries(ctx);
-			const projection: ProjectedEntryLike[] = Array.isArray(event.context?.contextEntries) && !waited
+			const projection: ProjectedEntryLike[] = Array.isArray(event.context?.contextEntries)
 				? event.context.contextEntries : project(ctx, branch);
 			const view = { branch, projection, window: model.contextWindow };
 			const active = estimateActiveContextTokens(projection, branch);
 			const decision = evaluateCompactionTrigger({
 				phase, activeContextTokens: active, currentModel: toModelSnapshot(model)!,
 				previousModel: toModelSnapshot(pendingDownshiftModel), windowState, config,
-				hasPendingAsyncCandidate: asyncCompactor.hasReadyCandidate(),
-				hasInFlightAsync: asyncCompactor.hasInFlight(),
+				hasPendingAsyncCandidate: false,
+				hasInFlightAsync: false,
 				hasFollowUpWork: mid && Boolean(event.toolResults?.length || event.context?.pendingMessages?.length || event.context?.canContinue),
 			});
 			const downshift = decision.action === "model_downshift" && pendingDownshiftModel !== null;
@@ -1283,17 +1173,16 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 			const needsCommit = request?.action === "checkpoint" || downshift ||
 				((!autonomous || decision.status.hardLimitReached) &&
 					(decision.action === "sync_compact" || decision.action === "post_turn_compact"));
-			const preparing = decision.action === "start_async" && !autonomous;
+			// Early folds never generate a handoff. Capacity/idle triggers still try
+			// folding first, independently of whether early folding is enabled.
+			const earlyFold = rawConfig.foldPercent > 0 && view.window > 0 &&
+				decision.status.scopeTokens >= Math.floor(view.window * rawConfig.foldPercent / 100);
 			if (request?.action === "fold" || (!request && rawConfig.memoryMode === "collaborative" &&
-				!downshift && (needsCommit || preparing))) {
+				!downshift && (needsCommit || earlyFold))) {
 				const drafts = foldDrafts(view, request?.ids);
-				if (drafts.length) {
-					asyncCompactor.cancel("fold");
-					return { entries: [...entries, ...drafts] };
-				}
+				if (drafts.length) return { entries: [...entries, ...drafts] };
 			}
 			if (!needsCommit) {
-				if (preparing && !request) startBackgroundCompaction(ctx, view, model, config);
 				refreshStatus(ctx, active, { usageUnknown: hasUnconfirmedPostCompactionUsage(projection, branch) });
 				return;
 			}
@@ -1304,18 +1193,6 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 				refreshStatus(ctx);
 				return;
 			}
-			// A finished speculative job is an optimization, not a trigger.
-			if (!request && !downshift) {
-				if (!mid && !waited && asyncCompactor.hasInFlight()) {
-					await asyncCompactor.waitForPending(15_000);
-					if (epoch !== sessionEpoch) return;
-					return handleBoundary(event, ctx, phase, true);
-				}
-				const ready = takeValidCandidate(view, model, config);
-				if (ready) return buildBoundaryCompactionResult(entries, ready, ctx);
-			}
-
-			asyncCompactor.cancel(request ? "model_request" : decision.reason);
 			const checkpoint = request?.action === "checkpoint" ? request : undefined;
 			const plan = planFor(ctx, view, config, phase, checkpoint ? 0 : config.keepRecentTokens);
 			if (!plan) return;
@@ -1364,7 +1241,6 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 			sessionEpoch++;
 			stopSettingsWatcher();
 			lastSettingsSyncCtx = null;
-			asyncCompactor.cancel("shutdown");
 			clearObservedNestedOps();
 			unregisterFromCustomFooter();
 			customFooterDetected = false;
@@ -1394,9 +1270,8 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 						case "toggle": {
 							const nextEnabled = !resolved.enabled;
 							runtimeEnabledOverride = nextEnabled;
-						syncMemoryTool(ctx);
+							syncMemoryTool(ctx);
 							if (!nextEnabled) {
-								asyncCompactor.cancel("disabled");
 								pendingDownshiftModel = null;
 								downshiftCompactionPending = false;
 							}
@@ -1426,7 +1301,6 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 
 							runtimeAutoCompactOverride = nextAuto;
 							if (!nextAuto) {
-								asyncCompactor.cancel("auto_compact_disabled");
 								pendingDownshiftModel = null;
 								downshiftCompactionPending = false;
 							}
@@ -1452,7 +1326,6 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 								configSources,
 								status,
 								windowState,
-								asyncState: asyncCompactor.getVisualState(),
 								modelKey: currentModel ? formatModelKey(currentModel) : undefined,
 								pendingDownshiftFrom: pendingDownshiftModel
 									? formatModelKey(pendingDownshiftModel)
@@ -1472,7 +1345,6 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 							if (typeof pi?.appendEntry === "function") {
 								pi.appendEntry(WINDOW_STATE_CUSTOM_TYPE, windowState);
 							}
-							asyncCompactor.cancel("reset-window");
 							refreshStatus(ctx);
 							notify(
 								ctx,

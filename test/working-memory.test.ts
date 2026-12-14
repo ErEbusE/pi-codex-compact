@@ -193,8 +193,23 @@ test("explicit fold preserves tool pairing, paged recall survives resume and lat
 	assert.equal(h.calls.length, 0);
 });
 
+test("early folding uses its own scope threshold and no speculative model call", async () => {
+	for (const [config, expected] of [
+		[{}, true], [{ foldPercent: 0 }, false], [{ foldPercent: 78 }, false],
+		[{ memoryMode: "autonomous" }, false], [{ memoryMode: "automatic" }, false],
+		[{ scope: "body_after_prefix" }, false],
+	] as const) {
+		const h = fixture({ ...config, postTurnPercent: 0, asyncEnabled: true });
+		const id = h.observe("a".repeat(64_000 * 4 * 0.76));
+		h.reply("consumed");
+		const entries = await h.boundary();
+		assert.equal(entries?.[0].targetId === id, expected);
+		assert.equal(h.calls.length, 0);
+	}
+});
+
 test("collaborative folds consumed successful observations before paying for an automatic summary", async () => {
-	const h = fixture({ autoCompactTokenLimit: 100 });
+	const h = fixture({ autoCompactTokenLimit: 100, foldPercent: 0 });
 	const failed = h.observe("error".repeat(5000), true);
 	const id = h.observe("old output".repeat(2500));
 	h.reply("processed");

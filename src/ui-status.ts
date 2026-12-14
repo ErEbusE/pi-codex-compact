@@ -24,7 +24,6 @@ export const CUSTOM_FOOTER_EVENTS = {
 	discover: "custom-footer:discover",
 } as const;
 
-export type AsyncVisualState = "idle" | "running" | "ready";
 export type StatusBarColor = "dim" | "warning" | "error";
 
 function formatWindowNumber(windowState: WindowState): string {
@@ -83,10 +82,10 @@ export function resolveStatusBarColor(input: {
 	if (status.hardLimitReached || status.tokenLimitReached) {
 		return "error";
 	}
-	if (status.asyncThresholdReached || status.postTurnReached) {
+	if (status.postTurnReached) {
 		return "warning";
 	}
-	if (status.asyncThresholdLimit === null && status.postTurnLimit === null && status.usagePercent > 70) {
+	if (status.postTurnLimit === null && status.usagePercent > 70) {
 		return "warning";
 	}
 	return "dim";
@@ -95,7 +94,7 @@ export function resolveStatusBarColor(input: {
 /**
  * Build the compact status shown in Pi's status bar (or in-place inside
  * `pi-custom-footer` replacing the built-in `context` item):
- * - Extension on + auto-compact on:  `7.6%/1.0M (auto 0)`, `76.2%/1.0M (auto 0 ⟳)`
+ * - Extension on + auto-compact on:  `7.6%/1.0M (auto 0)`, `91.2%/1.0M (auto 0 !)`
  * - Extension on + auto-compact off: `7.6%/1.0M (0)` (mirrors Pi native omitting `auto`)
  * - Extension off (or showStatus false): `undefined` (hands display back to Pi native)
  */
@@ -106,7 +105,6 @@ export function formatStatusBarText(input: {
 	usageUnknown?: boolean;
 	contextWindow?: number;
 	windowState: WindowState;
-	asyncState: AsyncVisualState;
 	config: ResolvedModelCompactConfig;
 }): string | undefined {
 	const {
@@ -116,7 +114,6 @@ export function formatStatusBarText(input: {
 		usageUnknown,
 		contextWindow,
 		windowState,
-		asyncState,
 		config,
 	} = input;
 	if (!enabled || !config.showStatus) return undefined;
@@ -133,13 +130,7 @@ export function formatStatusBarText(input: {
 	if (autoCompactEnabled) {
 		const due =
 			!usageUnknown && status !== undefined && (status.tokenLimitReached || status.hardLimitReached);
-		if (asyncState === "running") {
-			metaParts.push("⟳");
-		} else if (due) {
-			metaParts.push("!");
-		} else if (asyncState === "ready") {
-			metaParts.push("✓");
-		}
+		if (due) metaParts.push("!");
 	}
 
 	return `${percentText}/${windowText} (${metaParts.join(" ")})`;
@@ -150,14 +141,13 @@ export function formatStatusBarText(input: {
  */
 export function formatDetailedStatusReport(input: {
 	config: ResolvedModelCompactConfig;
-	rawConfig: CodexCompactConfig;
+	rawConfig: CodexCompactConfig & { memoryMode?: string; foldPercent?: number };
 	autoCompactEnabled?: boolean;
 	autoCompactSource?: string;
 	nativeAutoCompactEnabled?: boolean;
 	configSources?: readonly string[];
 	status?: ContextWindowStatus;
 	windowState: WindowState;
-	asyncState: AsyncVisualState;
 	modelKey?: string;
 	pendingDownshiftFrom?: string | null;
 	warnings?: string[];
@@ -171,7 +161,6 @@ export function formatDetailedStatusReport(input: {
 		configSources,
 		status,
 		windowState,
-		asyncState,
 		modelKey,
 		pendingDownshiftFrom,
 		warnings,
@@ -187,7 +176,6 @@ export function formatDetailedStatusReport(input: {
 	const autoLimit = status ? formatTokenCount(status.autoCompactLimit) : "n/a";
 	const hardLimit = status ? formatTokenCount(status.hardWindowLimit) : "n/a";
 	const postTurnLimit = status ? formatTokenCount(status.postTurnLimit) : "n/a";
-	const asyncLimit = status ? formatTokenCount(status.asyncThresholdLimit) : "n/a";
 	const modelOverrideCount = Object.keys(rawConfig.modelOverrides).length;
 	const overrideStatus = effectiveModelKey && rawConfig.modelOverrides[effectiveModelKey]
 		? "matched"
@@ -212,6 +200,9 @@ export function formatDetailedStatusReport(input: {
 		`Model: ${effectiveModelKey ?? "unknown"}`,
 		`Window: #${formatWindowNumber(windowState)}`,
 		`Context: ${activeTokens} active tokens (${usage} of window)`,
+		...(rawConfig.memoryMode === "collaborative"
+			? [`Early fold: ${rawConfig.foldPercent ? rawConfig.foldPercent + "%" : "off"} (consumed tool results only)`]
+			: []),
 		`Scope: ${config.scope} · baseline ${baseline}`,
 		`Auto limit: ${autoLimit} tokens (${config.autoCompactPercent}%)`,
 		`Hard limit: ${hardLimit} tokens (${config.hardWindowPercent}%)`,
@@ -219,11 +210,6 @@ export function formatDetailedStatusReport(input: {
 			config.postTurnPercent === 0
 				? "disabled"
 				: `${postTurnLimit} tokens (${config.postTurnPercent}%)`
-		}`,
-		`Async: ${
-			config.asyncEnabled
-				? `${asyncState} · threshold ${asyncLimit} tokens (${config.asyncThresholdPercent}%)`
-				: "disabled"
 		}`,
 		`Retention: keep recent ${formatTokenCount(config.keepRecentTokens)} tokens · user goals ${formatTokenCount(
 			config.retainedUserMessagesMaxTokens,

@@ -392,7 +392,7 @@ test("computeContextWindowStatus supports total and body_after_prefix scopes", (
 	assert.equal(totalStatus.tokenLimitReached, true);
 	assert.equal(totalStatus.hardLimitReached, false);
 	assert.equal(totalStatus.postTurnReached, true);
-	assert.equal(totalStatus.asyncThresholdReached, true);
+	assert.equal(totalStatus.asyncThresholdReached, false);
 
 	const bodyState: WindowState = {
 		...state,
@@ -480,8 +480,8 @@ test("evaluateCompactionTrigger respects priority order across phases", () => {
 	});
 	assert.equal(postTurn.action, "post_turn_compact");
 
-	// 4. Async background compaction at 75% (below 80% post-turn / 90% sync)
-	const startAsync = evaluateCompactionTrigger({
+	// The former speculative threshold has no effect.
+	const below = evaluateCompactionTrigger({
 		phase: "mid_turn",
 		activeContextTokens: 76_000,
 		currentModel: smallModel,
@@ -491,5 +491,5 @@ test("evaluateCompactionTrigger respects priority order across phases", () => {
 		hasInFlightAsync: false,
 		hasFollowUpWork: true,
 	});
-	assert.equal(startAsync.action, "start_async");
+	assert.equal(below.action, "none");
 });

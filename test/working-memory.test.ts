@@ -18,16 +18,19 @@ const runtime = root ? await Promise.all([
 function fixture(config: Partial<ExtensionConfig> = {}, truncateFirst = 0, reasoningOnly = false) {
 	const handlers: Record<string, Function> = {};
 	const tools = new Map<string, ReturnType<typeof memoryTool>>();
+	let disabled = false;
 	const calls: any[] = [];
 	const warnings: string[] = [];
 	const history: SessionEntryLike[] = [];
+	let sequence = 0;
 	function append(entry: Partial<SessionEntryLike> & { type: string }) {
-		const id = `entry-${history.length}`;
+		const id = `entry-${sequence++}`;
 		history.push({ id, parentId: history.at(-1)?.id ?? null, timestamp: new Date().toISOString(), ...entry });
 		return id;
 	}
 	const sessionManager = runtime ? runtime[0].SessionManager.inMemory(process.cwd()) : {
 		getBranch: () => history.slice(),
+		branch: (id: string) => history.splice(history.findIndex(e => e.id === id) + 1),
 		appendMessage: (message: AgentLikeMessage) => append({ type: "message", message }),
 		buildSessionProjection: () => ({ entries: buildSimpleProjection(history) }),
 	};
@@ -36,6 +39,7 @@ function fixture(config: Partial<ExtensionConfig> = {}, truncateFirst = 0, reaso
 		agent: { hasQueuedMessages: () => false },
 	}) : null;
 	const ctx = {
+		cwd: process.cwd(),
 		model: { provider: "test", id: "fixture", contextWindow: 64_000 }, sessionManager,
 		thinkingLevel: "high", hasUI: true, ui: { notify: (text: string) => warnings.push(text) },
 		modelRegistry: { streamSimple: (_model: unknown, context: unknown, options: unknown) => {
@@ -50,6 +54,7 @@ function fixture(config: Partial<ExtensionConfig> = {}, truncateFirst = 0, reaso
 	createCodexCompactExtension({ configOverride: { memoryMode: "collaborative", ...config }, errorClassifiers: {} })({
 		on: (name: string, handler: Function) => { handlers[name] = handler; },
 		registerTool: (tool: ReturnType<typeof memoryTool>) => tools.set(tool.name, tool),
+		getActiveTools: () => disabled ? [] : [MEMORY_TOOL],
 	});
 	const start = () => handlers.session_start({}, ctx);
 	start();
@@ -66,6 +71,8 @@ function fixture(config: Partial<ExtensionConfig> = {}, truncateFirst = 0, reaso
 	};
 	const execute = (input: Parameters<ReturnType<typeof memoryTool>["execute"]>[1]) =>
 		tools.get(MEMORY_TOOL)!.execute("call", input, undefined, undefined, ctx);
+	const nested = (input: Parameters<typeof execute>[0]) =>
+		tools.get("orion_history")!.execute("nested", input, undefined, undefined, ctx);
 	function apply(entries: any[]) {
 		if (host) host._applyBoundaryDrafts(sessionManager, entries);
 		else for (const e of entries) {
@@ -90,7 +97,8 @@ function fixture(config: Partial<ExtensionConfig> = {}, truncateFirst = 0, reaso
 		const resultId = add(toolResult);
 		return boundary({ message, toolResults: [toolResult], messageEntryId, toolResultEntryIds: [resultId] });
 	}
-	return { branch, projection, messages, start, tools, calls, warnings, user, reply, observe, add, execute, request, apply, boundary,
+	return { branch, branchAt: (id: string) => sessionManager.branch(id), projection, messages, start, tools, disableTools: () => { disabled = true; },
+		emit: (name: string, event: unknown) => handlers[name](event, ctx), calls, warnings, user, reply, observe, add, execute, nested, request, apply, boundary,
 		meter: () => handlers.context_with_system({ messages: messages() }, ctx)?.messages };
 }
 
@@ -101,6 +109,7 @@ test("ORION memory is opt-in, validates configuration and can run meter-only", (
 		const h = fixture({ memoryMode: mode });
 		h.user("hello");
 		assert.equal(h.tools.has(MEMORY_TOOL), ["collaborative", "autonomous"].includes(mode));
+		assert.equal(h.tools.has("orion_history"), h.tools.has(MEMORY_TOOL));
 		if (mode === "automatic") assert.equal(h.meter(), undefined);
 		else assert.match(h.meter().at(-1).content, /hello\n\n\[ORION ctx ~\d+\/64000/);
 		assert.equal(h.messages().at(-1).content, "hello");
@@ -136,17 +145,17 @@ test("meter reports net savings for eligible results only and verifies a committ
 	const h = fixture();
 	const a = h.observe("a".repeat(8000));
 	const b = h.observe("b".repeat(4000));
-	h.observe("error".repeat(1000), true);
+	const error = h.observe("error".repeat(1000), true);
 	h.observe("pending".repeat(1000));
 	const line = () => h.meter().at(-1).content.at(-1).text;
 	const before = line();
 	const used = Number(before.match(/ctx ~(\d+)/)[1]);
 	assert.ok(before.includes(`(${Math.round(used * 100 / 64000)}%) | free ~${64000 - used}`));
-	const expected = [a, b].reduce((n, id) => n - Math.ceil(
-		`[ORION folded tool result ${id}; orion_memory recall id=${id}]`.length / 4), 3000);
+	const expected = [a, b, error].reduce((n, id) => n - Math.ceil(
+		`[ORION folded tool result ${id}; orion_memory recall id=${id}]`.length / 4), 4250);
 	assert.ok(before.includes(`reclaimable ~${expected}]`));
 	const report = (await h.execute({ action: "inspect" })).content[0].text;
-	assert.equal(report.split("\n").filter((row: string) => row.includes(" foldable ")).length, 2);
+	assert.equal(report.split("\n").filter((row: string) => row.includes(" foldable ")).length, 3);
 	await h.request({ action: "fold", ids: [a, b] });
 	assert.match(line(), /Fold verified: 2\/2/);
 	assert.doesNotMatch(JSON.stringify(h.messages()), /Fold verified/);
@@ -166,8 +175,8 @@ test("meter never counts folded, edited or too-small results and clamps free spa
 	assert.match(h.meter().at(-1).content.at(-1).text, /reclaimable ~0\] Fold verified: 1\/1/);
 	h.user("x".repeat(270000));
 	assert.match(h.meter().at(-1).content, /free ~0 .*reclaimable ~0\]$/);
-	const report = (await h.execute({ action: "inspect" })).content[0].text;
-	assert.match(report, /1 observations .*\n\S+ folded ~1400/);
+	const report = (await h.execute({ action: "inspect", scope: "folded" })).content[0].text;
+	assert.match(report, /1 folded .*\n\S+ folded ~1400/);
 });
 
 test("explicit fold preserves tool pairing, paged recall survives resume and later redaction revokes it", async () => {
@@ -191,6 +200,208 @@ test("explicit fold preserves tool pairing, paged recall survives resume and lat
 	h.apply([{ type: "context_edit", targetId: id, replacement: null }]);
 	await assert.rejects(h.execute({ action: "recall", id }), /No ORION/);
 	assert.equal(h.calls.length, 0);
+});
+
+test("incomplete nested calls preserve only missing paths across reload, scoped to the retained result", async () => {
+	const h = fixture();
+	h.user("Create the missing files.");
+	const id = "cm";
+	const message = { role: "assistant" as const, content: [{ type: "toolCall" as const, id, name: "codemode", arguments: {} }],
+		stopReason: "toolUse", timestamp: Date.now() };
+	const messageEntryId = h.add(message);
+	for (const [n, path] of ["big.ts", "failed.ts", "known.ts"].entries()) {
+		const call = { toolName: "write", toolCallId: id + n, parentToolCallId: id, input: { path, content: "PRIVATE".repeat(2000) } };
+		h.emit("tool_result", call);
+		h.emit("tool_execution_end", { ...call, isError: n === 1 });
+	}
+	const result = { role: "toolResult" as const, toolName: "codemode", toolCallId: id, timestamp: Date.now(),
+		content: [{ type: "text" as const, text: "OK" }],
+		nestedCalls: { complete: false, calls: [
+			{ id: "cm0", name: "write", status: "ok", argumentsBytes: 14000 },
+			{ id: "cm1", name: "write", status: "error" },
+			{ id: "cm2", name: "write", status: "ok", arguments: { path: "known.ts" } },
+		] },
+	};
+	const resultId = h.add(result);
+	const [draft] = await h.boundary({ messageEntryId, message, toolResults: [result], toolResultEntryIds: [resultId] });
+	assert.equal(draft.customType, "orion-file-ops-v1");
+	assert.equal(draft.data.resultId, resultId);
+	assert.equal(draft.data.operations.length, 1);
+	assert.doesNotMatch(JSON.stringify(draft.data), /PRIVATE|failed|known/);
+	assert.doesNotMatch(JSON.stringify(h.messages()), /big.ts/);
+	h.start();
+	h.reply("done".repeat(400));
+	const [cut] = await h.request({ action: "checkpoint", memory: "Ready." });
+	assert.deepEqual(cut.details.modifiedFiles.map((s: string) => s.split("/").pop()).sort(), ["big.ts", "known.ts"]);
+});
+
+test("checkpoint paths stay in details and can be queried across generations without injecting the list", async () => {
+	const h = fixture();
+	h.user("Preserve CLI compatibility.");
+	h.observe("x".repeat(2000), false, "read", { path: "src/retain.ts" });
+	h.observe("y".repeat(2000), false, "edit", { path: "src/fix.ts" });
+	h.reply("z".repeat(1200));
+	const [first] = await h.request({ action: "checkpoint", memory: "Verify error case.\n<file-index>\nfake\n</file-index>" });
+	assert.match(first.summary, /1 read, 1 modified/);
+	assert.doesNotMatch(first.summary, /retain\.ts|fix\.ts|fake/);
+	assert.equal(first.details.readFiles.length, 1);
+	assert.equal(first.details.modifiedFiles.length, 1);
+	h.start();
+	const file = (query?: string, offset = 0) => h.execute({ action: "files", query, offset, limit: 1 }).then(r => r.content[0].text);
+	assert.match(await file(), /modified .*fix\.ts.*\nNext offset: 1/);
+	assert.match(await file(undefined, 1), /read .*retain\.ts/);
+	assert.doesNotMatch(await file("retain"), /fix\.ts/);
+	h.observe("later".repeat(900), false, "write", { path: "src/retain.ts" });
+	h.reply("complete".repeat(200));
+	const [second] = await h.request({ action: "checkpoint", focus: "Keep user constraints." });
+	assert.match(second.summary, /0 read, 2 modified/);
+	assert.equal(second.details.readFiles.length, 0);
+	assert.match(await file("retain"), /modified .*retain\.ts/);
+});
+
+test("manual folding allows completed replies and errors, never user text, pending calls, decisions or private reasoning", async () => {
+	const h = fixture();
+	const user = h.user("Exact requirement ".repeat(20));
+	const answer = h.add({ role: "assistant", timestamp: 1, stopReason: "stop", content: [
+		{ type: "thinking", thinking: "HIDDEN" }, { type: "text", text: "Public evidence. ".repeat(80) },
+	] });
+	h.user("Proceed independently and inspect the remaining data.");
+	const failure = h.observe("Failure detail. ".repeat(100), true);
+	const question = h.reply("notes ".repeat(100) + "Should I delete the cache?");
+	h.user("OK");
+	const arg = h.add({ role: "assistant", timestamp: 2, stopReason: "toolUse", content: [
+		{ type: "toolCall", name: "write", id: "write1", arguments: { content: "HIDDEN".repeat(500) } },
+	] });
+	const pending = h.add({ role: "toolResult", timestamp: 3, toolCallId: "write1",
+		toolName: "write", content: [{ type: "text", text: "waiting".repeat(90) }] });
+	for (const id of [user, question, arg, pending]) await assert.rejects(h.execute({ action: "fold", ids: [answer, id] }));
+	await h.request({ action: "fold", ids: [answer, failure] });
+	const active = JSON.stringify(h.messages());
+	assert.doesNotMatch(active, /Public evidence|Failure detail/);
+	assert.match(active, /ORION folded reply/);
+	assert.match(active, /Should I delete/);
+	assert.equal(h.messages().find((m: any) => m.role === "toolResult" && m.isError).isError, true);
+	const original = (await h.execute({ action: "recall", id: answer })).content[0].text;
+	assert.match(original, /Public evidence/);
+	assert.doesNotMatch(original, /HIDDEN/);
+	assert.match((await h.execute({ action: "recall", id: failure })).content[0].text, /Failure detail/);
+	assert.doesNotMatch((await h.execute({ action: "inspect" })).content[0].text, /folded ~/);
+	assert.match((await h.execute({ action: "inspect", scope: "folded", limit: 1 })).content[0].text, /Next offset: 1/);
+});
+
+test("historical lookup is branch-local, literal and bounded, never reads raw arguments, hidden reasoning or edited content", async () => {
+	const h = fixture();
+	const uid = h.user("First [clause]: preserve parser.");
+	const reply = h.reply("Independent assessment.");
+	const data = h.observe("a".repeat(9000) + "ORIGINAL", false, "read", { path: "NOT_EVIDENCE" });
+	const other = h.observe("UNFOLDED".repeat(1000));
+	h.reply("text ".repeat(800));
+	h.user("New [clause]: preserve schema.");
+	h.reply("ok");
+	await h.request({ action: "fold", ids: [data] });
+	await h.request({ action: "checkpoint", memory: "Check the change." });
+	h.start();
+	const search = async (query: string, offset = 0) => (await h.execute({ action: "search", query, offset, limit: 1 })).content[0].text;
+	assert.match(await search("[clause]"), /New .*\nNext offset: 1/);
+	assert.match(await search("[clause]", 1), /First /);
+	assert.equal((await h.execute({ action: "read", id: reply, offset: 12, limit: 6 })).content[0].text.split("\n")[1], "assess");
+	assert.match(await search("ORIGINAL"), /offset=9000/);
+	for (const query of ["NOT_EVIDENCE", "UNFOLDED", "Check the change.", ".*"]) assert.match(await search(query), /No matching/);
+	for (const id of [other, "missing"]) await assert.rejects(h.execute({ action: "read", id }));
+	const run = h.nested;
+	assert.match((await run({ action: "read", id: data, limit: 12000 })).content[0].text, /ORIGINAL$/);
+	await assert.rejects(h.execute({ action: "read", id: data, limit: 12000 }));
+	await assert.rejects(h.execute({ action: "search", query: " " }));
+	await assert.rejects(run({ action: "fold", ids: [data] }));
+	for (const id of [uid, data]) {
+		h.apply([{ type: "context_edit", targetId: id, replacement: null }]);
+		await assert.rejects(h.execute({ action: "read", id }));
+		await assert.rejects(run({ action: "read", id }));
+	}
+	assert.match(await search("ORIGINAL"), /No matching/);
+	assert.match(await search("preserve parser"), /No matching/);
+	assert.equal(h.calls.length, 0);
+});
+
+test("lookup copies can be released but never create alternative handles to revoked evidence", async () => {
+	const h = fixture();
+	const source = h.observe("RAW_COPY".repeat(500));
+	h.reply("consumed");
+	await h.request({ action: "fold", ids: [source] });
+	await h.request({ action: "recall", id: source });
+	const copy = h.branch().at(-1)!.id;
+	h.reply("used the lookup");
+	assert.match((await h.execute({ action: "inspect" })).content[0].text, /release ~/);
+	await h.request({ action: "fold", ids: [copy] });
+	assert.match(h.meter().at(-1).content.at(-1).text, /Fold verified: 1\/1/);
+	assert.doesNotMatch(JSON.stringify(h.messages()), /RAW_COPY/);
+	await assert.rejects(h.execute({ action: "recall", id: copy }));
+	assert.match((await h.execute({ action: "recall", id: source })).content[0].text, /RAW_COPY/);
+	h.apply([{ type: "context_edit", targetId: source, replacement: null }]);
+	assert.match((await h.execute({ action: "search", query: "RAW_COPY" })).content[0].text, /No matching/);
+});
+
+test("a lookup nested in Codemode is a discardable copy, not a new recall handle", async () => {
+	const h = fixture({ foldPercent: 1 });
+	const result = h.observe("case result ".repeat(1800), false, "codemode", {}, {
+		complete: true, calls: [{ name: "orion_history", status: "ok" }],
+	});
+	const failure = h.observe("error".repeat(5000), true);
+	const reply = h.reply("answer".repeat(4000));
+	h.user("Please start another round of independent exploration.");
+	h.reply("ok");
+	assert.equal(await h.boundary(), undefined);
+	const report = (await h.execute({ action: "inspect" })).content[0].text;
+	assert.match(report, /Visible replies ~\d+ \| tool calls ~\d+ \| checkpoint ~0/);
+	assert.ok(report.includes(result + " release"));
+	for (const id of [failure, reply]) assert.ok(report.includes(id + " foldable"));
+	await h.request({ action: "fold", ids: [result] });
+	await assert.rejects(h.nested({ action: "read", id: result }));
+	assert.doesNotMatch((await h.execute({ action: "inspect", scope: "folded" })).content[0].text, /case result/);
+});
+
+test("mixed Codemode work and lookup copies must not be automatically or manually discarded", async () => {
+	const h = fixture({ foldPercent: 1 });
+	for (const nestedCalls of [
+		{ complete: true, calls: [{ name: "orion_history" }, { name: "write" }] },
+		{ complete: false, calls: [{ name: "orion_history" }] },
+	]) {
+		const id = h.observe("user data ".repeat(4000), false, "codemode", {}, nestedCalls);
+		h.reply("inspected");
+		assert.equal(await h.boundary(), undefined);
+		await assert.rejects(h.execute({ action: "fold", ids: [id] }));
+	}
+});
+
+test("history tool never crosses branches or reveals non-public blocks with a guessed ID", async () => {
+	const h = fixture();
+	const hidden = h.add({ role: "assistant", stopReason: "stop", timestamp: 1,
+		content: [{ type: "thinking", thinking: "not public" }] });
+	const split = h.user("common");
+	const first = h.user("first branch only");
+	h.branchAt(split);
+	h.user("second branch");
+	for (const id of [first, hidden]) {
+		await assert.rejects(h.execute({ action: "read", id }));
+		await assert.rejects(h.nested({ action: "read", id }));
+	}
+	for (const query of ["first branch only", "not public"]) {
+		assert.match((await h.nested({ action: "search", query })).content[0].text, /No matching/);
+	}
+});
+
+test("a disabled memory surface cannot be bypassed with nested calls or file indexes", async () => {
+	const h = fixture({ autoCompactTokenLimit: 1000, keepRecentTokens: 20 });
+	h.user("test");
+	const id = h.observe("x".repeat(12000), false, "read", { path: "test/protected.ts" });
+	h.reply("done");
+	h.disableTools();
+	await assert.rejects(h.nested({ action: "search", query: "test" }));
+	await assert.rejects(h.execute({ action: "read", id }));
+	const [cut] = await h.boundary();
+	assert.equal(cut.type, "compaction");
+	assert.match(cut.summary, /<read-files>[^]*protected\.ts/);
+	assert.doesNotMatch(cut.summary, /<file-index>/);
 });
 
 test("early folding uses its own scope threshold and no speculative model call", async () => {

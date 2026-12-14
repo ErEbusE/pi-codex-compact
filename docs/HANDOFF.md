@@ -16,7 +16,7 @@
 
 | 能力层级 | 适用任务类型 | 模型选型原则 | 推荐思考强度 |
 | --- | --- | --- | --- |
-| **Tier 1 · 架构与并发边界** | 核心协议改动（`summarizer.ts` / `async-compactor.ts` / `index.ts`）、竞态/缓存疑难修复、深度架构评审 | 选用当前环境最强的旗舰推理模型 | `high`（局部改动可用 `medium`） |
+| **Tier 1 · 架构与并发边界** | 核心协议改动（`summarizer.ts` / `working-memory.ts` / `history.ts` / `index.ts`）、竞态/缓存疑难修复、深度架构评审 | 选用当前环境最强的旗舰推理模型 | `high`（局部改动可用 `medium`） |
 | **Tier 2 · 通用实现与回归** | 常规功能迭代、纯逻辑模块（`token-window.ts` / `history-retention.ts`）、Pi 协议对齐、定点 bugfix 与单测 | 选用高性价比主力编码模型 | 中等任务优先 `medium`，复杂任务 `high` |
 | **Tier 3 · 快速外围与文档** | 结构清晰的配置/UI/文档/脚本任务（`config.ts` / `ui-status.ts` / `README.md`）、独立单测补充、辅助初审 | 选用低延迟轻量模型或独立配额池快速模型 | `medium` 或 `high` |
 

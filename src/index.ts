@@ -6,8 +6,9 @@
  * so unit and integration tests can execute directly under Node's test runner.
  */
 
+import { historyTool } from "./history.ts";
 import { canInstall, suffixBudget } from "./commit-policy.ts";
-import { boundaryRequest, foldDrafts, handoffHistory, hasMemoryActions, memoryTool, meter, withMeter, type MemoryView } from "./working-memory.ts";
+import { boundaryRequest, foldDrafts, handoffHistory, hasMemoryActions, MEMORY_TOOL, memoryTool, meter, withMeter, type MemoryView } from "./working-memory.ts";
 import type { ExtensionConfig } from "./config.ts";
 import { watch as watchFs, type FSWatcher } from "node:fs";
 import {
@@ -21,6 +22,8 @@ import {
 	buildHybridRetentionPlan,
 	buildSimpleProjection,
 	extractFileOpsFromToolInvocation,
+	FILE_SUPPLEMENT,
+	missingNestedFiles,
 	formatCompactionSummary,
 } from "./history-retention.ts";
 import { SummaryTruncatedError, summarizeForCompaction } from "./summarizer.ts";
@@ -503,17 +506,24 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 		}
 
 		function memoryView(ctx: any): MemoryView | undefined {
-			if (!ctx?.model || !getEffectiveConfig(ctx.model).enabled || !hasMemoryActions(rawConfig.memoryMode)) return;
+			if (!ctx?.model || !getEffectiveConfig(ctx.model).enabled || !memoryAvailable()) return;
 			const branch = getBranchEntries(ctx);
 			return { branch, projection: project(ctx, branch), window: ctx.model.contextWindow };
 		}
 
 		let toolRegistered = false;
+		function memoryAvailable(): boolean {
+			return toolRegistered && hasMemoryActions(rawConfig.memoryMode) &&
+				(typeof pi.getActiveTools !== "function" || pi.getActiveTools().includes(MEMORY_TOOL));
+		}
 		function syncMemoryTool(ctx: any): void {
 			if (typeof pi.registerTool !== "function") return;
 			const enabled = hasMemoryActions(rawConfig.memoryMode) && getEffectiveConfig(ctx.model).enabled;
 			if (enabled === toolRegistered) return;
 			pi.registerTool({ ...memoryTool(memoryView), exposure: enabled ? "model-only" : "hidden" });
+			const history = historyTool(ctx => memoryAvailable() && getEffectiveConfig(ctx?.model).enabled
+				? getBranchEntries(ctx) : undefined);
+			pi.registerTool({ ...history, exposure: enabled ? "codemode" : "hidden" });
 			toolRegistered = enabled;
 		}
 
@@ -737,7 +747,7 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 				errorClassifiers,
 			});
 
-			const summary = formatCompactionSummary(result.summary, plan, { cwd: sessionCwd });
+			const summary = formatCompactionSummary(result.summary, plan, { cwd: sessionCwd, fileIndex: memoryAvailable() });
 			const modelKey = formatModelKey(args.targetModel);
 			const details: CodexCompactionDetails = {
 				version: 1,
@@ -924,7 +934,6 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 		});
 
 		pi.on("model_select", (event: any, ctx: any) => {
-
 			const prevModel = event?.previousModel as ModelLike | undefined;
 			const nextModel = (event?.model ?? ctx?.model) as ModelLike | undefined;
 
@@ -1150,7 +1159,7 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 				windowState = recordServerUsageBaseline(windowState, event.message.usage);
 			}
 			const auto = getAutoCompactState().enabled;
-			const request = mid && hasMemoryActions(rawConfig.memoryMode) ? boundaryRequest(event) : undefined;
+			const request = mid && memoryAvailable() ? boundaryRequest(event) : undefined;
 			if ((!auto && !request) || activeCompactionToken !== null) {
 				refreshStatus(ctx);
 				return;
@@ -1178,7 +1187,7 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 			const earlyFold = rawConfig.foldPercent > 0 && view.window > 0 &&
 				decision.status.scopeTokens >= Math.floor(view.window * rawConfig.foldPercent / 100);
 			if (request?.action === "fold" || (!request && rawConfig.memoryMode === "collaborative" &&
-				!downshift && (needsCommit || earlyFold))) {
+				memoryAvailable() && !downshift && (needsCommit || earlyFold))) {
 				const drafts = foldDrafts(view, request?.ids);
 				if (drafts.length) return { entries: [...entries, ...drafts] };
 			}
@@ -1203,7 +1212,7 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 			activeCompactionToken = lock;
 			try {
 				const result = checkpoint?.memory ? {
-					summary: formatCompactionSummary(checkpoint.memory, plan, { cwd: resolveSessionCwd(ctx) }),
+					summary: formatCompactionSummary(checkpoint.memory, plan, { cwd: resolveSessionCwd(ctx), fileIndex: memoryAvailable() }),
 					firstKeptEntryId: plan.firstKeptEntryId,
 					details: {
 						version: 1 as const, source: "pi-codex-compact" as const, triggerPhase: phase,
@@ -1236,7 +1245,22 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 			}
 		}
 
-		pi.on("turn_end", (event: any, ctx: any) => handleBoundary(event, ctx, "mid_turn"));
+		pi.on("turn_end", async (event: any, ctx: any) => {
+			const epoch = sessionEpoch;
+			const boundary = await handleBoundary(event, ctx, "mid_turn");
+			if (epoch !== sessionEpoch || ctx.signal?.aborted || !getEffectiveConfig(ctx?.model).enabled || !event.toolResultEntryIds?.length ||
+				event.toolResultEntryIds.length !== event.toolResults?.length) return boundary;
+			const extra = [];
+			for (const [i, result] of event.toolResults.entries()) {
+				const observed = observedNestedOpsByRoot.get(result.toolCallId);
+				if (!observed?.length) continue;
+				const operations = missingNestedFiles(result, observed);
+				if (!operations.length) continue;
+				const resultId = event.toolResultEntryIds[i];
+				extra.push({ type: "custom", customType: FILE_SUPPLEMENT, data: { resultId, operations } });
+			}
+			return extra.length ? { ...boundary, entries: [...(boundary?.entries ?? event.entries ?? []), ...extra] } : boundary;
+		});
 		pi.on("agent_before_settle", (event: any, ctx: any) => handleBoundary(event, ctx, "post_turn"));
 
 		pi.on("session_shutdown", () => {

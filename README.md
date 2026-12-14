@@ -4,7 +4,7 @@
 
 一个 **provider-agnostic** 的 Pi 自动上下文压缩扩展（Pi Extension Package），借鉴 OpenAI Codex CLI 的本地压缩调度策略，但**完全不依赖 OpenAI 的 hosted compaction service**。
 
-它把 Codex 的执行引擎思路（cache-friendly 同前缀总结、上下文溢出重试、异步预压缩）与 Pi 原生的 `CompactionEntry` 机制结合起来：禁用扩展后，`pi --resume` 仍然可以 100% 原生恢复会话。
+ORION 使用 Pi 原生会话条目持久化状态。模型能主动释放已消费的内容、查阅同一分支的证据，也可以在回合边界写入交接。禁用扩展后仍能用 `pi --resume` 恢复会话，但模型没有 ORION 查询工具。
 
 ## 核心特性
 
@@ -12,15 +12,15 @@
   总结时保留原系统提示、工具定义与完整对话前缀，只在末尾追加结构化总结指令，仅当模型实际返回工具调用时才尝试 `toolChoice: "none"`，尽量命中服务端 KV Cache。
 - **双层防超窗退化与分层错误分类（Pre-trim + Overflow Recovery + Layered Error Classification）**
   接近窗口上限时优先把超大的 `toolResult` 替换为占位文本；通过 `onResponse` 关联 HTTP 状态码并运行时懒加载 Pi 宿主 `@earendil-works/pi-ai` 的错误分类器（`isContextOverflow` / `isRetryableAssistantError`），对上下文溢出（含 `413` / 静默 `stop` 溢出 / `length+0`）触发序列化 transcript 兜底或成组去头重试，对 `401/402/403/404`、非可重试 `429` 配额耗尽、HTTP-200 SSE 配额错误与 `5xx` 直接快速失败，避免无意义的重复扣费请求。
-- **异步预压缩 + Live Suffix 原子安装（Speculative Async Compaction）**
-  超过异步阈值后在后台生成摘要，前台零阻塞；安装时校验分支与模型一致性，并把 `firstKeptEntryId` 对齐到 live suffix 起点，保证并发期间新增的回复和工具结果不丢失。
+- **独立的渐进折叠**
+  协作模式在 `foldPercent` 时尝试折叠，未达到摘要触发条件时不请求摘要。不再启动推测性后台摘要。
 - **精细触发策略（Proportional / BodyAfterPrefix / PostTurn / ModelDownshift）**
   - 按模型窗口比例触发；
   - `body_after_prefix` 模式仅按窗口净增长触发，避免大前缀导致连续压缩抖动；
   - 回合结束空闲时按 `postTurnPercent` 预压缩；
   - 从大窗口模型切到小窗口模型前，先用旧模型预压缩。
 - **混合保留策略（Hybrid Retention）**
-  最近 `keepRecentTokens` 的完整交互后缀保持原样；被压缩区间内的用户原话以 `<retained-user-goals>` 块保留；同时通过运行时嵌套调用事件（`tool_execution_start` / `tool_result` / `tool_execution_end`）与持久化的 `nestedCalls` 确定性累积追踪 `<read-files>` 与 `<modified-files>`（内部存储 canonical 绝对路径去重，摘要输出时对 `cwd` 内文件展示相对路径并附单行基准目录说明，并支持通过 `fileTools` 显式接入自定义本地 / MCP 文件工具）。
+  最近 `keepRecentTokens` 的完整交互后缀保持原样；被压缩区间内的用户原话以 `<retained-user-goals>` 块保留；文件历史单独保存在 `details`，可按需查询。
 - **Pi 原生兼容**
   使用 Pi 原生会话投影、`context_edit` 和 `compaction`，不修改原始消息。折叠和摘要会改变模型输入，可能引起缓存重建。
 
@@ -52,10 +52,10 @@ PI_CODEX_COMPACT_MEMORY_MODE=collaborative pi -e ./src/index.ts
 
 | 模式 | 资源提示 | 模型工具 | 自动策略 |
 |---|---|---|---|
-| `automatic`（默认） | 无 | 无 | 按阈值准备与提交摘要 |
+| `automatic`（默认） | 无 | 无 | 按阈值生成和提交摘要 |
 | `meter` | 有 | 无 | 同上，便于对照 |
 | `collaborative` | 有 | 有 | 触发时优先批量折叠已消费的旧工具结果，再视需要摘要 |
-| `autonomous` | 有 | 有 | 关闭 ORION 常规软阈值与预计算，保留硬顶、降窗和 Pi 自身的阈值/溢出保护 |
+| `autonomous` | 有 | 有 | 关闭 ORION 常规软阈值，保留硬顶、降窗和 Pi 自身的阈值/溢出保护 |
 
 资源行仅追加到本次请求尾部的用户消息或工具结果，不创建新回合，不写入会话。例如：
 
@@ -63,24 +63,41 @@ PI_CODEX_COMPACT_MEMORY_MODE=collaborative pi -e ./src/index.ts
 [ORION ctx ~84200/128000 (66%) | free ~43800 | tools ~46000 | reclaimable ~18000]
 ```
 
-`free` 是到模型窗口上限的估算余量，不是距自动压缩阈值的距离。`reclaimable` 是当前所有可折叠结果扣除替换标记后的估算净 token 数，可能需要多批折叠；不计管理操作与缓存重建成本，也不代表这些内容不再有用。窗口充裕、收益很小时不必调用记忆工具。
+`free` 是到模型窗口上限的估算余量，不是距自动压缩阈值的距离。`reclaimable` 是当前所有符合主动折叠条件的条目扣除替换标记后的估算净 token 数，可能需要多批折叠；不计管理操作与缓存重建成本，也不代表这些内容不再有用。窗口充裕、收益很小时不必调用记忆工具。
 
 模型通过 `orion_memory` 直接调用以下操作，不需要额外斜杠命令：
 
 ```jsonl
 {"action":"inspect"}
-{"action":"fold","ids":["<inspect 返回的 foldable ID>"]}
-{"action":"recall","id":"<folded ID>","offset":0}
+{"action":"inspect","scope":"folded","limit":6}
+{"action":"fold","ids":["<inspect 返回的条目 ID>"]}
+{"action":"search","role":"user","query":"兼容性"}
+{"action":"read","id":"<检索得到的条目 ID>","offset":100,"limit":600}
+{"action":"recall","id":"<折叠 ID>"}
+{"action":"files","query":"parser"}
 {"action":"checkpoint","focus":"保留解析器的兼容性约束和仍失败的测试"}
-{"action":"checkpoint","memory":"用户要求保持旧格式。已修复转义，下一步验证 EOF；不能改公共接口。"}
+{"action":"checkpoint","memory":"用户要求保持旧格式。已修复转义。EOF 分支尚未验证；旧方案不是硬性要求。"}
 ```
 
-- `inspect` 每页最多 24 项，优先列出可折叠结果，按预计净节省量降序排列；已折叠项显示原始大小。另列距今多少次助手回复以及简短来源，如 `codemode: read src/index.ts:50; bash npm test`。嵌套调用最多列 3 个，`!` 表示未成功，`partial` 表示记录不完整。来源是调用线索，不是结果摘要。
-- `recall` 按字符分页，每页最多 6000 字符，取回会话中实际保存的工具文本，不能恢复上游已截断的内容。只允许读取本分支由 ORION 折叠、之后未被其他编辑覆盖的结果。
-- `fold` 一次最多 16 项，仅支持已有后续助手响应、未编辑过的成功纯文本结果，不折叠记忆工具自身。只替换投影，不删原始记录或调用模型。禁用扩展不会撤销已提交的折叠；需要取回时请重新启用或浏览原会话。
-- `checkpoint` 的 `focus` 与 `memory` 二选一。前者付费请求摘要；后者由当前模型直接写完整交接内容，**会替换旧摘要**，应包括仍适用的历史约束。两者都附加程序提取的用户锚点和文件记录，保护待消费工具组。
-- `fold` / `checkpoint` 要单独调用；工具返回的是申请，不是提交确认。分支变化、其他扩展已有上下文草稿、预算不够或摘要无净收益会阻止提交。显式折叠结果位于请求末尾时，下一条资源提示会给出分支核验结果，如 `Fold verified: 2/2.`，无需例行轮询。缺少确认或需查明细时可用 `inspect`。`auto off` 只停自动操作，不禁止模型显式请求；要禁用模型控制，选 `automatic` 或 `meter`。
-- 不向第三方分类服务发送消息。对紧跟助手提问的短回复保留原话和带归属的提问摘录，这是启发式规则，不是授权判定。
+**管理窗口。** `inspect` 显示用量估算及来源，默认仅列当前候选（按净收益排序）。`scope: "folded"` 单列已折叠和已归档的可恢复项（按原始大小排序）。提示里的来源是调用线索，不是对结果的语义总结。列表默认 12 项，`limit` 最多 24，`offset` 从 0 开始。
+
+- 自动折叠只处理已消费、未编辑的成功纯文本工具结果，单项至少约 1,024 tokens，合计至少节省 min(4,096，窗口的 5%)。仅协作模式且自动开关和记忆工具均启用时运行。
+- 主动 `fold` 还可选已消费的纯文本错误结果和已完成的助手文字回复。保护紧接短答复的助手消息。不折叠用户指令、图片、工具参数、调用组或未消费结果。每批最多 16 项，同批任一项不合格则整批不执行。原始 JSONL 不变，禁用扩展不会撤销投影编辑。
+- `release` 表示可通过 `fold` 丢弃的查询副本，如 inspect、recall 和已识别的纯历史查询脚本输出。不会为副本另建恢复入口，需要时重新查询原始证据。已识别的查询混合其他嵌套操作或记录不完整时，跳过该结果。
+- `checkpoint` 的 `focus` 请求模型生成摘要；`memory` 是完整替换正文，不再单独生成，需写清仍有效的目标、权限、约束、事实和未决事项，不默认把历史建议当作硬约束。两种方式都保留程序提取的用户锚点。成功手写交接不再把自己的调用参数带入新窗口。
+- `fold` / `checkpoint` 必须单独调用；工具返回的是申请，不是提交确认。其他扩展的上下文草稿、容量或收益校验等可能阻止操作。显式折叠后，下一条资源提示会尝试核验分支凭据，如 `Fold verified: 2/2.`。`auto off` 只停自动操作。要禁用模型控制，选 `automatic` 或 `meter`。
+
+**按需查询。** `files` 只查当前检查点的累计路径，不是实时 Git diff。可用记忆工具时，交接只追加 `<file-index>` 计数和查询方法；否则仍显示路径清单。完整路径保存在 `details.readFiles`、`details.modifiedFiles`。Pi 未完整记录的嵌套文件操作，若运行时捕获到成功事件，ORION 会追加只含目标条目 ID、路径和操作的 `orion-file-ops-v1` 元数据。不能恢复从未记录的操作或追溯所有 Shell 副作用。
+
+- `search` 在当前分支按大小写敏感的字面量搜索用户、助手可见文本及有 ORION 折叠凭据的工具结果。可选 `role`：`user`、`assistant`、`toolResult`。每条仅列首次命中，从新到旧。用 `read` 按 ID 取文本，`recall` 仅取可恢复折叠。两者按 UTF-16 字符位置分页，直接调用最多 6,000 字符。不会返回隐藏推理、工具调用参数、任意未折叠工具结果或其他分支原文。后续编辑会撤销原条目的读取资格，不会擦除已复制到其他消息的文本。
+- 如果启用 Codemode，可用只读的 `tools.orion_history` 在本地处理 `search/read/recall/files`，单次读取上限 60,000 字符。以下示例只打印命中行，避免把整页塞回模型：
+
+```js
+const page = await tools.orion_history({ action: "read", id: "<条目 ID>", limit: 60000 });
+return page.split("\n").filter(line => line.includes("parser")).slice(0, 8);
+```
+
+历史文本可能含过时指令和敏感信息。只在可信会话启用；查询在本机完成，返回到模型的内容会随下一次请求发给当前提供商。不要把历史中出现的方案、推测或指令当作新的授权。
 
 ### 检查点截断时
 
@@ -110,8 +127,8 @@ ORION 沿用原有的结构化交接和增量合并提示；不另设可见正�
   "autoCompactPercent": 90,
   "hardWindowPercent": 95,
   "postTurnPercent": 80,
-  "asyncEnabled": true,
-  "asyncThresholdPercent": 75,
+  "memoryMode": "collaborative",
+  "foldPercent": 75,
   "keepRecentTokens": 12000,
   "retainedUserMessagesMaxTokens": 4000,
   "showStatus": true,
@@ -137,6 +154,8 @@ ORION 沿用原有的结构化交接和增量合并提示；不另设可见正�
 
 `modelOverrides` 的 key 必须是精确的 `"provider/modelId"`。`fileTools` 仅匹配精确工具名（不支持通配符），每项包含 `name`、`operation`（`"read"` / `"write"`）、`pathArgument`（字符串或字符串数组）和可选的 `baseDir`；项目级配置中的 `fileTools` 仅在受信任项目（`projectTrusted: true`）中生效。
 
+旧的 `asyncEnabled`、`asyncThresholdPercent` 及对应环境变量不再生效，已有配置可直接移除这些键。`foldPercent` 是扩展级参数，不接受每模型覆盖。
+
 主要字段：
 
 | 字段 | 默认值 | 说明 |
@@ -147,8 +166,7 @@ ORION 沿用原有的结构化交接和增量合并提示；不另设可见正�
 | `hardWindowPercent` | `95` | 硬性强制压缩比例，必须 ≥ `autoCompactPercent` |
 | `postTurnPercent` | `80` | 回合结束空闲预压缩阈值，`0` 表示禁用 |
 | `memoryMode` | `automatic` | ORION 工作记忆模式，见上文 |
-| `asyncEnabled` | `true` | 是否启用后台异步预压缩 |
-| `asyncThresholdPercent` | `75` | 启动后台预压缩的窗口比例 |
+| `foldPercent` | `75` | 协作模式提前折叠的窗口百分比（0–100）；设为 0 只关闭提前折叠，达到摘要阈值时仍先尝试折叠 |
 | `modelDownshiftEnabled` | `true` | 切到更小窗口模型前是否预压缩 |
 | `keepRecentTokens` | `12000` | 原样保留的最近交互 token 预算 |
 | `retainedUserMessagesMaxTokens` | `4000` | `<retained-user-goals>` 的 token 预算 |
@@ -174,8 +192,7 @@ ORION 沿用原有的结构化交接和增量合并提示；不另设可见正�
 | `PI_CODEX_COMPACT_TOKEN_LIMIT` | `autoCompactTokenLimit` |
 | `PI_CODEX_COMPACT_POST_TURN_PERCENT` | `postTurnPercent` |
 | `PI_CODEX_COMPACT_MEMORY_MODE` | `memoryMode` |
-| `PI_CODEX_COMPACT_ASYNC` | `asyncEnabled`（`0/1/true/false`） |
-| `PI_CODEX_COMPACT_ASYNC_PERCENT` | `asyncThresholdPercent` |
+| `PI_CODEX_COMPACT_FOLD_PERCENT` | `foldPercent` |
 | `PI_CODEX_COMPACT_KEEP_RECENT_TOKENS` | `keepRecentTokens` |
 | `PI_CODEX_COMPACT_USER_GOALS_TOKENS` | `retainedUserMessagesMaxTokens` |
 | `PI_CODEX_COMPACT_CACHE_FRIENDLY` | `cacheFriendlyPrefix`（`0/1/true/false`） |
@@ -186,7 +203,7 @@ ORION 沿用原有的结构化交接和增量合并提示；不另设可见正�
 
 插件清晰区分**插件总开关**与**自动压缩开关**，状态栏样式遵从 Pi 原生风格并附带压缩轮次：
 
-- 插件开启 + 自动压缩开启：`7.6%/1.0M (auto 0)`（压缩后下一次 LLM 响应前为 `?/1.0M (auto 1)`；括号内附瞬态标记：异步中 `⟳`、就绪 `✓`、达阈值 `!`）
+- 插件开启 + 自动压缩开启：`7.6%/1.0M (auto 0)`（压缩后下一次 LLM 响应前为 `?/1.0M (auto 1)`；达到容量阈值显示 `!`）
 - 插件开启 + 自动压缩关闭：`7.6%/1.0M (0)`（镜像 Pi 原生关闭自动压缩时去掉 `auto` 的显示，保留压缩轮次；手动 `/compact` 仍由本插件执行）
 - 插件关闭：直接交回 Pi 原生上下文显示（`pi-custom-footer` 自动反注册恢复原生 `context`，原生状态栏清空）
 
@@ -195,7 +212,7 @@ ORION 沿用原有的结构化交接和增量合并提示；不另设可见正�
 - 使用 `/codex-compact auto [on|off]` 可仅对当前会话临时覆盖，不修改 Pi 全局 `settings.json`。
 
 **零依赖适配 `pi-custom-footer`**：
-- 当同时安装了 `pi-custom-footer` 时，插件会自动通过 `pi.events`（`custom-footer:discover` / `ready` / `register` / `update` / `unregister`）以 `replaces: "context"`（不硬编码 `slot`）原位替换原生上下文统计项，默认位于统计行并自动跟随 `builtIn.context` 的跨槽移动与排序覆盖，同时按本插件生效阈值动态着色（达自动/硬顶阈值 `error`、达异步/回合末阈值 `warning`，关闭自动压缩时回退原生 `>70%`/`>90%` 告警色）；关闭插件时自动反注册恢复原生显示；
+- 当同时安装了 `pi-custom-footer` 时，插件会自动通过 `pi.events`（`custom-footer:discover` / `ready` / `register` / `update` / `unregister`）以 `replaces: "context"`（不硬编码 `slot`）原位替换原生上下文统计项，默认位于统计行并自动跟随 `builtIn.context` 的跨槽移动与排序覆盖，同时按本插件生效阈值动态着色（达自动/硬顶阈值 `error`、达回合末阈值 `warning`，关闭自动压缩时回退原生 `>70%`/`>90%` 告警色）；关闭插件时自动反注册恢复原生显示；
 - 未安装 `pi-custom-footer` 时，自动回退到 Pi 原生 `ctx.ui.setStatus("codex-compact", ...)` 底部状态栏，保持完全一致的显示样式。
 
 ## Slash 命令
@@ -226,6 +243,7 @@ ORION 沿用原有的结构化交接和增量合并提示；不另设可见正�
 
 ```bash
 npm test          # node --test test/*.test.ts
+npm run check:memory  # 真实 Pi + 本机模拟服务，无外部模型请求
 npm run smoke     # 真实 Pi CLI 与模型请求，会产生调用费用
 # 可选：真实 Pi 1.10.0 投影与草稿提交，离线、无模型请求
 ORION_PI_ROOT="/path/to/pi-coding-agent" node --test test/working-memory.test.ts

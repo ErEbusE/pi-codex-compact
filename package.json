@@ -1,7 +1,7 @@
 {
   "name": "pi-codex-compact",
   "version": "0.1.0",
-  "description": "Provider-agnostic Codex-inspired auto-compaction extension for Pi: cache-friendly same-prefix summarization, speculative async compaction, BodyAfterPrefix/PostTurn/ModelDownshift triggers, and hybrid retention.",
+  "description": "ORION working memory for Pi: reversible folds, branch-local evidence retrieval, cache-friendly summaries and guarded handoffs.",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -21,6 +21,7 @@
   },
   "scripts": {
     "test": "node --test test/*.test.ts",
+    "check:memory": "node scripts/check-memory.mjs",
     "smoke": "node scripts/smoke-test.mjs"
   },
   "peerDependencies": {

@@ -443,6 +443,44 @@ function addObservedOp(
 	}
 }
 
+// Persist only the path and operation that Pi omitted from a nested-call
+// record. Link to the durable result entry, not a provider's reusable call ID.
+export const FILE_SUPPLEMENT = "orion-file-ops-v1";
+
+export function missingNestedFiles(
+	result: AgentLikeMessage,
+	observed: readonly ObservedFileOperation[],
+): ObservedFileOperation[] {
+	if (result.role !== "toolResult" || !isRecord(result.nestedCalls) || result.nestedCalls.complete !== false) return [];
+	const handled = new Set<string>();
+	if (Array.isArray(result.nestedCalls.calls)) {
+		for (const call of result.nestedCalls.calls) {
+			if (!isRecord(call) || typeof call.id !== "string") continue;
+			if (call.status !== "ok" || isRecord(call.arguments)) handled.add(call.id);
+		}
+	}
+	return observed.filter(op => op.callId && !handled.has(op.callId))
+		.map(({ operation, path }) => ({ operation, path }));
+}
+
+function fileSupplements(entries: readonly ProjectedEntryLike[]): Map<string, ObservedFileOperation[]> {
+	const supplements = new Map<string, ObservedFileOperation[]>();
+	for (const { sourceEntry } of entries) {
+		const { type, customType, data } = sourceEntry;
+		if (type !== "custom" || customType !== FILE_SUPPLEMENT || !isRecord(data) ||
+			typeof data.resultId !== "string" || !Array.isArray(data.operations)) continue;
+		const ops: ObservedFileOperation[] = [];
+		for (const op of data.operations) {
+			if (isRecord(op) && (op.operation === "read" || op.operation === "modify") &&
+				typeof op.path === "string" && isAbsolute(op.path)) {
+				ops.push({ operation: op.operation, path: op.path });
+			}
+		}
+		supplements.set(data.resultId, ops);
+	}
+	return supplements;
+}
+
 export function extractFileOperations(
 	compactedEntries: readonly ProjectedEntryLike[],
 	previousDetails?: unknown,
@@ -470,6 +508,7 @@ export function extractFileOperations(
 	}
 
 	// Pass 1: collect failed direct toolCall IDs so failed reads/writes are never reported as succeeded.
+	const supplements = fileSupplements(compactedEntries);
 	const failedToolCallIds = new Set<string>();
 	for (const entry of compactedEntries) {
 		for (const message of entry.messages) {
@@ -488,6 +527,7 @@ export function extractFileOperations(
 	for (const entry of compactedEntries) {
 		for (const message of entry.messages) {
 			if (message.role === "toolResult") {
+				for (const op of supplements.get(entry.sourceEntry.id) ?? []) addObservedOp(op, readSet, modifiedSet);
 				const recordedNestedCallIds = new Set<string>();
 				const nestedCalls = isRecord(message.nestedCalls) ? message.nestedCalls.calls : undefined;
 				if (Array.isArray(nestedCalls)) {
@@ -1105,6 +1145,8 @@ function formatLastAssistantResponseNote(response: RetainedAssistantResponse): s
 }
 
 export interface FormatCompactionSummaryOptions {
+	/** Keep canonical paths in details, not in every subsequent model request. */
+	fileIndex?: boolean;
 	/** Current working directory used to shorten display paths inside `cwd`. */
 	cwd?: string;
 	/** Home directory override for `~` expansion on `cwd`. */
@@ -1157,6 +1199,7 @@ export function formatCompactionSummary(
 	// switches always render fresh details-backed paths and stay 100% idempotent.
 	let cleanedBody = stripStandaloneBlockTag(summaryBody.trim(), "last-assistant-response");
 	cleanedBody = stripStandaloneBlockTag(cleanedBody, "retained-user-goals");
+	cleanedBody = stripStandaloneBlockTag(cleanedBody, "file-index");
 	cleanedBody = stripStandaloneBlockTag(cleanedBody, "read-files");
 	cleanedBody = stripStandaloneBlockTag(cleanedBody, "modified-files");
 	cleanedBody = stripFilePathsBaseNote(cleanedBody);
@@ -1171,8 +1214,29 @@ export function formatCompactionSummary(
 		);
 	}
 
-	const formattedReads = plan.fileOps.readFiles.map((p) => formatTrackedPathForDisplay(p, options));
-	const formattedModified = plan.fileOps.modifiedFiles.map((p) =>
+	if (options?.fileIndex) {
+		const { readFiles, modifiedFiles } = plan.fileOps;
+		if (readFiles.length || modifiedFiles.length) {
+			sections.push(`<file-index>\nCheckpoint: ${readFiles.length} read, ${modifiedFiles.length} modified. Paths: orion_memory action=files.\n</file-index>`);
+		}
+	} else {
+		appendFileLists(sections, plan.fileOps, options);
+	}
+
+	if (plan.retainedLastAssistantResponse) {
+		const escapedText = escapeLastAssistantBlockTags(plan.retainedLastAssistantResponse.text);
+		const note = formatLastAssistantResponseNote(plan.retainedLastAssistantResponse);
+		sections.push(
+			[LAST_ASSISTANT_RESPONSE_OPEN, note, escapedText, LAST_ASSISTANT_RESPONSE_CLOSE].join("\n"),
+		);
+	}
+
+	return sections.join("\n\n");
+}
+
+function appendFileLists(sections: string[], fileOps: TrackedFileOperations, options?: FormatCompactionSummaryOptions) {
+	const formattedReads = fileOps.readFiles.map((p) => formatTrackedPathForDisplay(p, options));
+	const formattedModified = fileOps.modifiedFiles.map((p) =>
 		formatTrackedPathForDisplay(p, options),
 	);
 	const usedRelativePath =
@@ -1200,14 +1264,4 @@ export function formatCompactionSummary(
 			].join("\n"),
 		);
 	}
-
-	if (plan.retainedLastAssistantResponse) {
-		const escapedText = escapeLastAssistantBlockTags(plan.retainedLastAssistantResponse.text);
-		const note = formatLastAssistantResponseNote(plan.retainedLastAssistantResponse);
-		sections.push(
-			[LAST_ASSISTANT_RESPONSE_OPEN, note, escapedText, LAST_ASSISTANT_RESPONSE_CLOSE].join("\n"),
-		);
-	}
-
-	return sections.join("\n\n");
 }

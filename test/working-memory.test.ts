@@ -432,6 +432,7 @@ test("inspect reads the committed batch for all pending pages without persisting
 	assert.ok(live[1].includes(old + " folded"));
 	assert.doesNotMatch(JSON.stringify(sent), /before boundary/);
 	assert.equal(JSON.stringify(sent).split("[ORION ctx").length, 2);
+	assert.match(sent.at(-2).content.at(-1).text, /Auto-folded: 1\./);
 	assert.equal(sent.at(-1).content, "preserve system patch");
 	assert.equal(JSON.stringify(h.messages()), before);
 	const redacted = structuredClone(h.messages());
@@ -440,6 +441,9 @@ test("inspect reads the committed batch for all pending pages without persisting
 	assert.equal(patched.at(-3).content[0].text, "redacted");
 	h.apply([{ type: "context_edit", targetId: toolResultEntryIds[1], replacement: { content: "private" } }]);
 	assert.equal(h.meter().at(-2).content[0].text, "private");
+	h.reply("continue");
+	h.user("next");
+	assert.doesNotMatch(h.meter().at(-1).content, /Auto-folded/);
 });
 
 test("assistant preview is bounded to the visible text of a live candidate, not tool arguments or archives", async () => {
@@ -470,6 +474,7 @@ test("follow-up meter verifies folds through a trailing system patch, without re
 	const wire = h.meter();
 	assert.equal(wire.at(-1).content, "patch");
 	assert.match(wire.at(-2).content.at(-1).text, /Fold verified: 1\/1/);
+	assert.doesNotMatch(JSON.stringify(wire), /Auto-folded/);
 	assert.doesNotMatch(JSON.stringify(h.messages()), /Fold verified/);
 });
 
@@ -528,6 +533,25 @@ test("files separate historical hosts, preserve canonical paths and paginate aft
 	assert.deepEqual(next.structuredContent.files, [{ kind: "modified", path: remote }]);
 	assert.match(next.content[0].text, /modified \[outside\]/);
 	assert.equal(next.structuredContent.nextOffset, undefined);
+});
+
+test("inspect uses multilingual visible estimates for both totals and rows, and flags automatic item eligibility", async () => {
+	const h = fixture();
+	const reply = h.reply("答案".repeat(1000));
+	const success = h.observe("甲".repeat(5000));
+	const error = h.observe("乙".repeat(5000), true);
+	const tiny = h.observe("丙".repeat(2000));
+	h.reply("ok");
+	h.user("new task");
+	const report: string = (await h.execute({ action: "inspect" })).content[0].text;
+	const row = (id: string) => report.split("\n").find(line => line.startsWith(id + " "))!;
+	assert.match(report, /Visible replies ~1501 /);
+	assert.match(row(reply), /foldable ~14\d\d/);
+	assert.match(row(success), /\[auto pool\]/);
+	assert.doesNotMatch(row(error), /auto pool/);
+	assert.match(row(error), /\[error\]/);
+	assert.doesNotMatch(row(tiny), /auto pool/);
+	assert.match(h.meter().at(-1).content, /tools ~9000 /);
 });
 
 test("multilingual savings estimates do not qualify more entries for automatic prefix edits", async () => {

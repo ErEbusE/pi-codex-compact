@@ -217,11 +217,11 @@ export function calculateUsageInputTokens(usage: TokenUsage | undefined): number
 	return positiveOrZero(usage.totalTokens);
 }
 
-function safeJsonLength(value: unknown): number {
+function safeJsonLength(value: unknown, utf8 = false): number {
 	if (value === undefined) return 0;
 	try {
 		const serialized = JSON.stringify(value);
-		return serialized ? serialized.length : 0;
+		return serialized ? (utf8 ? Buffer.byteLength(serialized) : serialized.length) : 0;
 	} catch {
 		return 0;
 	}
@@ -253,6 +253,16 @@ function estimateContentChars(content: string | readonly ContentPart[] | undefin
 		}
 	}
 	return chars;
+}
+
+// Composition is display-only. Keep the retention estimator unchanged.
+export function visibleTokens(part: ContentPart | string): number {
+	if (typeof part === "string") return Math.ceil(Buffer.byteLength(part) / 4);
+	if (part.type === "text" && typeof part.text === "string") return visibleTokens(part.text);
+	if (part.type === "image") return Math.ceil(ESTIMATED_IMAGE_CHARS / 4);
+	if (part.type !== "toolCall") return 0;
+	const nameBytes = typeof part.name === "string" ? Buffer.byteLength(part.name) : 0;
+	return Math.ceil((nameBytes + safeJsonLength(part.arguments ?? {}, true)) / 4);
 }
 
 /** Visible fold deltas only. UTF-8 bytes/4 is a rough multilingual proxy,

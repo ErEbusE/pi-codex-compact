@@ -57,6 +57,7 @@ const server = createServer(async (req, res) => {
 			const report = input.at(-1).output;
 			assert.match(report, /1 folded .*\n\S+ folded ~/);
 			assert.doesNotMatch(report, /before boundary/);
+			assert.match(report, /Auto-folded: 1\./);
 			assert.equal(report.split("[ORION ctx").length, 2);
 		}
 		if (index === 3) {

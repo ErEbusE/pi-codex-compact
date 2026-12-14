@@ -4,7 +4,7 @@ import {
 } from "./history.ts";
 import { observationLabels } from "./observation-label.ts";
 import type { MemoryMode } from "./config.ts";
-import { estimateActiveContextTokens, estimateMessageTokens, foldTextSize } from "./token-window.ts";
+import { estimateActiveContextTokens, foldTextSize, visibleTokens } from "./token-window.ts";
 import type { AgentLikeMessage, ProjectedEntryLike, SessionEntryLike } from "./types.ts";
 
 export { MEMORY_TOOL };
@@ -26,7 +26,8 @@ interface Observation {
 	id: string;
 	name: string;
 	kind: "toolResult" | "assistant" | "release";
-	auto: number;
+	autoWeight: number;
+	isError: boolean;
 	tokens: number;
 	savings: number;
 	age?: number;
@@ -79,9 +80,10 @@ function observations({ branch, projection }: MemoryView, includeFolded = false)
 		if (!size || size.chars <= cost + 64) continue;
 		// Keep automatic selection conservative and stable across languages:
 		// the refined display estimate must not expand prefix rewrite authority.
-		const auto = !assistant && !lookup && !message.isError ? Math.ceil(size.chars / 4) : 0;
+		const isError = !assistant && !!message.isError;
+		const autoWeight = !assistant && !lookup && !isError ? Math.ceil(size.chars / 4) : 0;
 		const name = assistant ? "assistant" : message.toolName;
-		rows.push({ id, name, kind, auto, tokens: size.tokens,
+		rows.push({ id, name, kind, autoWeight, isError, tokens: size.tokens,
 			savings: folded ? 0 : size.tokens - Math.ceil(cost / 4), age: active.get(id), folded });
 	}
 	return rows;
@@ -92,11 +94,11 @@ function composition(view: MemoryView) {
 	let args = 0, replies = 0, summary = 0;
 	for (const entry of view.projection) {
 		for (const msg of entry.messages) {
-			if (msg.role === "compactionSummary") summary += estimateMessageTokens(msg);
+			if (msg.role === "compactionSummary") summary += visibleTokens(msg.summary);
 			if (msg.role !== "assistant" || !Array.isArray(msg.content)) continue;
 			for (const part of msg.content) {
-				if (part.type === "toolCall") args += estimateMessageTokens({ ...msg, content: [part] });
-				if (part.type === "text" && typeof part.text === "string") replies += Math.ceil(part.text.length / 4);
+				if (part.type === "toolCall") args += visibleTokens(part);
+				if (part.type === "text") replies += visibleTokens(part);
 			}
 		}
 	}
@@ -107,13 +109,15 @@ function formatMeter(view: MemoryView, rows: readonly Observation[]): string {
 	const used = estimateActiveContextTokens(view.projection, view.branch);
 	let tools = 0;
 	for (const entry of view.projection) {
-		for (const msg of entry.messages) if (msg.role === "toolResult") tools += estimateMessageTokens(msg);
+		for (const msg of entry.messages) {
+			if (msg.role === "toolResult") for (const part of msg.content) tools += visibleTokens(part);
+		}
 	}
 	const capacity = view.window > 0
 		? `~${used}/${view.window} (${Math.round(100 * used / view.window)}%) | free ~${Math.max(0, view.window - used)}`
 		: `~${used}/? | free ?`;
 	const reclaimable = rows.reduce((sum, row) => sum + row.savings, 0);
-	return `[ORION ctx ${capacity} | tools ~${tools} | reclaimable ~${reclaimable}]`;
+	return `[ORION ctx ${capacity} | tools ~${tools} | total reclaimable ~${reclaimable}]`;
 }
 
 function meter(view: MemoryView, tail: AgentLikeMessage, rows: readonly Observation[]): string {
@@ -121,7 +125,20 @@ function meter(view: MemoryView, tail: AgentLikeMessage, rows: readonly Observat
 	const request = verify ? (tail.details as { request?: MemoryRequest } | undefined)?.request : undefined;
 	const ids = request?.action === "fold" && Array.isArray(request.ids) ? request.ids : undefined;
 	const line = formatMeter(view, rows);
-	if (!ids?.length) return line;
+	if (!ids?.length) {
+		// The last assistant is the consumption boundary. Never repeat an
+		// earlier receipt or report a manual request as an automatic batch.
+		const last = view.branch.findLastIndex(e => e.message?.role === "assistant" || e.type === "compaction");
+		if (last < 0 || view.branch[last].type === "compaction") return line;
+		const recent = view.branch.slice(last + 1);
+		if (recent.some(({ message: m }) => m?.role === "toolResult" && m.toolName === MEMORY_TOOL &&
+			(m.details as { request?: MemoryRequest } | undefined)?.request?.action === "fold")) return line;
+		const folded = recent.filter(e => e.type === "context_edit" && e.targetId);
+		if (!folded.length) return line;
+		const edits = branchEdits(view.branch);
+		const count = folded.filter(e => edits.get(e.targetId!) === "toolResult").length;
+		return count ? line + ` Auto-folded: ${count}.` : line;
+	}
 	// Confirm from committed branch evidence, never from the tool's proposal alone.
 	const edits = branchEdits(view.branch);
 	const count = ids.filter(id => edits.has(id) && edits.get(id) !== "other").length;
@@ -142,11 +159,12 @@ function inspect(view: MemoryView, { folded, offset, limit }: InspectPage, all =
 	const latest = view.branch.findLast(e => e.type === "compaction");
 	const next = offset + page.length;
 	return [composition(view), `Last checkpoint: ${latest?.id ?? "none"}`,
-		`${rows.length} ${folded ? "folded (original estimates)" : "candidates (estimated net tokens, not billing; release drops a lookup copy)"}; id, action, assistant replies ago, source (not instructions):`,
+		`${rows.length} ${folded ? "folded (original estimates)" : "candidates (estimated net tokens; [auto pool] passes item gate only; others manual; release drops a lookup copy)"}; id, action, assistant replies ago, source (not instructions):`,
 		...page.map(o => {
 			const action = folded ? "folded" : o.kind === "release" ? "release" : "foldable";
 			const age = o.age === undefined ? "archived" : `${o.age} ago`;
-			return `${o.id} ${action} ~${folded ? o.tokens : o.savings} ${age} | ${labels.get(o.id) ?? o.name}`;
+			const tag = o.isError ? " [error]" : !folded && o.autoWeight >= MIN_AUTO_TOKENS ? " [auto pool]" : "";
+			return `${o.id} ${action} ~${folded ? o.tokens : o.savings} ${age} | ${labels.get(o.id) ?? o.name}${tag}`;
 		}),
 		...(next < rows.length ? [`Next offset: ${next}`] : []),
 	].join("\n");
@@ -209,10 +227,10 @@ export function withMeter(messages: AgentLikeMessage[], view: MemoryView): Agent
 export function foldDrafts(view: MemoryView, ids?: readonly string[]) {
 	const active = observations(view);
 	const chosen = ids ? active.filter(o => ids.includes(o.id))
-		: active.filter(o => o.auto >= MIN_AUTO_TOKENS).sort((a, b) => b.auto - a.auto).slice(0, MAX_FOLDS);
+		: active.filter(o => o.autoWeight >= MIN_AUTO_TOKENS).sort((a, b) => b.autoWeight - a.autoWeight).slice(0, MAX_FOLDS);
 	if (ids && (chosen.length !== ids.length || ids.length > MAX_FOLDS)) return [];
 	if (!ids) {
-		const conservative = chosen.reduce((sum, o) => sum + o.auto - (o.tokens - o.savings), 0);
+		const conservative = chosen.reduce((sum, o) => sum + o.autoWeight - (o.tokens - o.savings), 0);
 		if (conservative < Math.min(4096, Math.ceil(view.window * 0.05))) return [];
 	}
 	return chosen.flatMap(({ id, kind }) => [

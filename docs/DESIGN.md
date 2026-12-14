@@ -47,6 +47,7 @@
    - 默认 `automatic`，另有 `meter`、`collaborative`、`autonomous`，启用范围见 README。使用宿主投影，旧宿主缺少投影方法时才使用本地实现。资源行只改当前请求末尾，可能影响尾部缓存，不写入历史。资源行给出总量、占比、剩余窗口、工具量和可折叠净量。净量与显式折叠共用资格检查和标记成本，不拼接历史正文。显式折叠后的确认只计算本分支实际存在且仍有效的折叠凭据，不把申请当作成功。
    - `inspect` 报告上下文组成，默认列当前候选与预计净收益，`scope=folded` 列历史凭据。只为当页提取有限的工具来源，不为标签调用模型。
    - 自动折叠限已消费的成功纯文本工具结果，每批至多 16 条，单项至少 1,024 估算 tokens，合计至少节约 min(4096, 5% 窗口)。主动可选错误结果及完成的助手文字回复，不选择紧接短答复的回复、调用参数或图片。编辑后紧跟同分支 `orion-fold-v1` 凭据；释放查询副本则用 `orion-release-v1`，不可凭此读回副本。
+   - 折叠后第一次请求前，若最近一次 usage 之后只有已核验的 ORION 编辑，按被替换的可见文本净差校正用量，不再只靠全窗口字符数折算；本地投影估算作为下界。跨检查点、第三方编辑或凭据缺失时回到本地估算，下次服务端回执到达后使用新基准。
    - `orion_memory` 直接调用。只读的 `orion_history` 只供嵌套工具，执行时复查主工具启用状态。两者共用分支内的字面量搜索和按 ID 读取：只取用户及助手可见文本和 ORION 折叠工具结果，不开放任意会话文件、隐藏推理、调用参数或已被其他编辑覆盖的原文。查询不创建单独数据库，不保证撤销其他位置的文本副本。
    - `memory` 手写交接仅在单次成功的控制调用、结果 ID、正文和投影尾部相符时提交。规划时去掉自身参数和确认回执，以无正文的调用边界表示更早的结果已消费；不把这份正文算成可回收历史。不放宽其他工具组保护。`focus` 仍调用摘要器。
    - 所有 ORION 检查点均以当前投影校验切点、未消费工具组、系统前缀、摘要及实时后缀。估计结果须小于压缩前且低于 min(硬顶, 95% 窗口)，并非精确 tokenizer 保证。通常保留预算最多占目标窗口 40%，未消费工具组优先，可超出该预算。无效结果不安装；溢出恢复必要时仍可交给 Pi。
@@ -62,7 +63,7 @@
 | --- | --- | --- |
 | `src/types.ts` | 全部共享结构化类型契约（单一事实源） | 零依赖（纯 TypeScript 类型） |
 | `src/config.ts` | 默认配置、全局/项目配置读取与校验、环境变量覆盖、`modelOverrides` 深合并与每模型解析（`DEFAULT_CODEX_COMPACT_CONFIG`、`validateConfig`、`loadCodexCompactConfig`、`resolveModelCompactConfig`） | `node:fs`、`node:os`、`node:path`、`./types.ts` |
-| `src/token-window.ts` | 窗口状态机（`WindowState`）、基线记录、窗口推进、Token 估算与触发决策（`WINDOW_STATE_CUSTOM_TYPE`、`restoreWindowStateFromEntries`、`estimateActiveContextTokens`、`recordServerUsageBaseline`、`advanceWindowState`、`computeContextWindowStatus`、`evaluateCompactionTrigger`） | 仅 `./types.ts` |
+| `src/token-window.ts` | 窗口状态机（`WindowState`）、基线记录、窗口推进、Token 估算与触发决策（`WINDOW_STATE_CUSTOM_TYPE`、`restoreWindowStateFromEntries`、`estimateActiveContextTokens`、`recordServerUsageBaseline`、`advanceWindowState`、`computeContextWindowStatus`、`evaluateCompactionTrigger`） | `history`、`types` |
 | `src/working-memory.ts` | 请求资源提示、模型工具、折叠资格、交接控制组校验 | `history`、`token-window`、`observation-label` 与类型 |
 | `src/observation-label.ts` | 从当前投影提取直接与嵌套工具的简短来源 | 类型 |
 | `src/commit-policy.ts` | 待消费工具组保护、后缀与提交预算 | `token-window` 与类型 |

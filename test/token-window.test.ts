@@ -1,4 +1,5 @@
 import test from "node:test";
+import { FOLD_RECORD, RELEASE_RECORD, marker } from "../src/history.ts";
 import assert from "node:assert/strict";
 
 import { DEFAULT_CODEX_COMPACT_CONFIG, resolveModelCompactConfig, validateConfig } from "../src/config.ts";
@@ -276,6 +277,39 @@ test("estimateActiveContextTokens uses valid assistant usage and invalidates on 
 	];
 	const fallbackTokens = estimateActiveContextTokens(projected, branchWithEdit);
 	assert.equal(fallbackTokens, estimateMessagesTokens([userMsg, asstMsg, trailingUser]));
+});
+
+test("only verified folds rebase the measured prefix, once, preserving subsequent input", () => {
+	const original: AgentLikeMessage = { role: "assistant", content: [
+		{ type: "thinking", thinking: "hidden".repeat(500) },
+		{ type: "text", text: "答".repeat(4000) },
+	], stopReason: "stop", timestamp: 1 };
+	const result: AgentLikeMessage = { role: "toolResult", content: [{ type: "text", text: "a".repeat(800) }],
+		toolCallId: "test", toolName: "read", isError: false, timestamp: 2 };
+	const usage = (id: string, input: number) => makeProjected(id, [{ role: "assistant", content: [],
+		stopReason: "stop", usage: { input, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: input + 10 }, timestamp: 3 }]);
+	const projected = [makeProjected("a", [original]), makeProjected("b", [result]), usage("measured", 9000),
+		makeProjected("tail", [{ role: "user", content: "12345678", timestamp: 4 }])];
+	const branch = projected.map(p => p.sourceEntry);
+	let expected = 9012;
+	for (const [index, targetId, kind, record] of [
+		[0, "a", "assistant", FOLD_RECORD], [1, "b", "release", RELEASE_RECORD],
+	] as const) {
+		const content = [{ type: "text" as const, text: marker(targetId, kind) }];
+		const edit = makeEntry("edit-" + targetId, "context_edit", { targetId, replacement: { content } });
+		branch.push(edit, makeEntry("proof-" + targetId, "custom", { parentId: edit.id, customType: record, data: targetId }));
+		projected[index].messages = [{ ...projected[index].messages[0], content } as AgentLikeMessage];
+		expected -= (index ? 200 : 1000) - Math.ceil(content[0].text.length / 4);
+	}
+	assert.equal(estimateActiveContextTokens(projected, branch), expected);
+	const fallback = estimateMessagesTokens(projected.flatMap(p => p.messages));
+	assert.equal(estimateActiveContextTokens(projected, branch.slice(0, -1)), fallback);
+	assert.equal(estimateActiveContextTokens(projected, [...branch, makeEntry("cut", "compaction")]), fallback);
+	assert.equal(estimateActiveContextTokens(projected, [...branch, makeEntry("later", "context_edit", {
+		targetId: "a", replacement: null,
+	})]), fallback);
+	const refreshed = usage("confirmed", 7700);
+	assert.equal(estimateActiveContextTokens([...projected, refreshed], [...branch, refreshed.sourceEntry]), 7710);
 });
 
 test("hasUnconfirmedPostCompactionUsage mirrors Pi post-compaction unknown semantics", () => {

@@ -1,3 +1,4 @@
+import { branchEdits, marker } from "./history.ts";
 import type {
 	AgentLikeMessage,
 	AssistantLikeMessage,
@@ -362,6 +363,45 @@ export function hasUnconfirmedPostCompactionUsage(
 	return true;
 }
 
+/** A committed ORION batch changes only known, already-consumed blocks.
+ * Rebase the last measured prefix by the visible text removed, rather than
+ * retokenizing the entire multilingual window with the chars/4 heuristic.
+ * Never carry a measurement across a cut, unknown edit, or missing target. */
+function foldSavingsSinceUsage(
+	projection: readonly ProjectedEntryLike[],
+	branch: readonly SessionEntryLike[],
+	usageIdx: number,
+	branchUsageIdx: number,
+): number | undefined {
+	if (branchUsageIdx < 0) return;
+	const edits = branchEdits(branch);
+	const targets = new Set<string>();
+	for (let i = branchUsageIdx + 1; i < branch.length; i++) {
+		const entry = branch[i];
+		if (entry.type === "compaction") return;
+		if (entry.type !== "context_edit") continue;
+		if (!entry.targetId || !edits.has(entry.targetId) || edits.get(entry.targetId) === "other") return;
+		targets.add(entry.targetId);
+	}
+	let saved = 0;
+	for (let i = 0; i < usageIdx && targets.size; i++) {
+		const { sourceEntry, messages } = projection[i];
+		if (!targets.delete(sourceEntry.id)) continue;
+		const original = sourceEntry.message;
+		const kind = edits.get(sourceEntry.id);
+		if (!original || !kind || kind === "other" || original.role !== (kind === "assistant" ? "assistant" : "toolResult")) return;
+		const [current] = messages;
+		if (messages.length !== 1 || current.role !== original.role || !Array.isArray(current.content) ||
+			current.content.length !== 1 || current.content[0].type !== "text" ||
+			current.content[0].text !== marker(sourceEntry.id, kind)) return;
+		// Reasoning is not visible text and may not count toward the next input.
+		if (!Array.isArray(original.content)) return;
+		const visible = original.content.filter(p => p.type === "text");
+		saved += Math.max(0, Math.ceil(estimateContentChars(visible) / 4) - estimateMessageTokens(current));
+	}
+	return targets.size === 0 ? saved : undefined;
+}
+
 export function estimateActiveContextTokens(
 	projectedEntries: readonly ProjectedEntryLike[],
 	branchEntries?: readonly SessionEntryLike[],
@@ -389,7 +429,7 @@ export function estimateActiveContextTokens(
 	}
 
 	if (usageEntryIdx >= 0) {
-		let usageValid = true;
+		let foldedTokens: number | undefined = 0;
 		if (branchEntries !== undefined) {
 			const usageSourceId = projectedEntries[usageEntryIdx].sourceEntry.id;
 			const branchUsageIdx = branchEntries.findIndex((entry) => entry.id === usageSourceId);
@@ -401,10 +441,12 @@ export function estimateActiveContextTokens(
 					break;
 				}
 			}
-			usageValid = branchUsageIdx > latestInvalidatingIdx;
+			if (branchUsageIdx <= latestInvalidatingIdx) {
+				foldedTokens = foldSavingsSinceUsage(projectedEntries, branchEntries, usageEntryIdx, branchUsageIdx);
+			}
 		}
 
-		if (usageValid) {
+		if (foldedTokens !== undefined) {
 			let trailingTokens = 0;
 			const firstEntryMsgs = projectedEntries[usageEntryIdx].messages;
 			for (let msgIdx = usageMsgIdx + 1; msgIdx < firstEntryMsgs.length; msgIdx++) {
@@ -413,7 +455,8 @@ export function estimateActiveContextTokens(
 			for (let entryIdx = usageEntryIdx + 1; entryIdx < projectedEntries.length; entryIdx++) {
 				trailingTokens += estimateMessagesTokens(projectedEntries[entryIdx].messages);
 			}
-			return usageTokens + trailingTokens;
+			const estimate = usageTokens + trailingTokens - foldedTokens;
+			return foldedTokens > 0 ? Math.max(estimate, estimateFallbackProjectedTokens(projectedEntries)) : estimate;
 		}
 	}
 

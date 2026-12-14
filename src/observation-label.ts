@@ -45,6 +45,15 @@ function label(message: ToolResultLikeMessage, args: unknown): string {
 	return name + (body ? ": " + (body.length > 84 ? body.slice(0, 83) + "…" : body) : "") + tail;
 }
 
+// Only a visible, unedited, completed reply may supply a preview. Use a
+// quoted single line so the preview cannot forge another candidate row.
+function replyLabel(text: string): string {
+	const clean = text.slice(0, 512).replace(/[\p{Cc}\p{Cf}\s]+/gu, " ").trim();
+	const chars = Array.from(clean);
+	const head = chars.slice(0, 56).join("");
+	return head ? "assistant " + JSON.stringify(head + (chars.length > 56 || text.length > 512 ? "…" : "")) : "assistant";
+}
+
 /** Only join projected calls with their own results, not arbitrary branch history.
  * Archived folds remain recallable but lose labels when the source leaves the projection. */
 export function observationLabels(projection: readonly ProjectedEntryLike[], ids: ReadonlySet<string>) {
@@ -55,6 +64,10 @@ export function observationLabels(projection: readonly ProjectedEntryLike[], ids
 			if (message.role === "assistant") {
 				calls.clear();
 				if (!Array.isArray(message.content)) continue;
+				if (ids.has(sourceEntry.id) && message.stopReason === "stop" && message === sourceEntry.message) {
+					const first = message.content.find(p => p.type === "text" && typeof p.text === "string" && p.text.trim());
+					if (first?.type === "text" && typeof first.text === "string") labels.set(sourceEntry.id, replyLabel(first.text));
+				}
 				for (const p of message.content) {
 					if (p.type === "toolCall" && typeof p.id === "string" && typeof p.name === "string") {
 						calls.set(p.id, { name: p.name, args: p.arguments });

@@ -8,7 +8,7 @@
 
 import { historyTool } from "./history.ts";
 import { canInstall, suffixBudget } from "./commit-policy.ts";
-import { boundaryRequest, foldDrafts, handoffHistory, hasMemoryActions, MEMORY_TOOL, memoryTool, meter, withMeter, type MemoryView } from "./working-memory.ts";
+import { boundaryRequest, foldDrafts, handoffHistory, hasMemoryActions, MEMORY_TOOL, memoryTool, withMeter, type MemoryView } from "./working-memory.ts";
 import type { ExtensionConfig } from "./config.ts";
 import { watch as watchFs, type FSWatcher } from "node:fs";
 import {
@@ -508,7 +508,7 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 		function memoryView(ctx: any): MemoryView | undefined {
 			if (!ctx?.model || !getEffectiveConfig(ctx.model).enabled || !memoryAvailable()) return;
 			const branch = getBranchEntries(ctx);
-			return { branch, projection: project(ctx, branch), window: ctx.model.contextWindow };
+			return { branch, projection: project(ctx, branch), window: ctx.model.contextWindow, cwd: resolveSessionCwd(ctx) };
 		}
 
 		let toolRegistered = false;
@@ -522,7 +522,7 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 			if (enabled === toolRegistered) return;
 			pi.registerTool({ ...memoryTool(memoryView), exposure: enabled ? "model-only" : "hidden" });
 			const history = historyTool(ctx => memoryAvailable() && getEffectiveConfig(ctx?.model).enabled
-				? getBranchEntries(ctx) : undefined);
+				? getBranchEntries(ctx) : undefined, resolveSessionCwd);
 			pi.registerTool({ ...history, exposure: enabled ? "codemode" : "hidden" });
 			toolRegistered = enabled;
 		}
@@ -530,8 +530,9 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 		pi.on("context_with_system", (event: any, ctx: any) => {
 			if (rawConfig.memoryMode === "automatic" || !ctx.model || !getEffectiveConfig(ctx.model).enabled) return;
 			const branch = getBranchEntries(ctx);
-			const line = meter({ branch, projection: project(ctx, branch), window: ctx.model.contextWindow }, event.messages.at(-1));
-			const messages = withMeter(event.messages, line);
+			const messages = withMeter(event.messages, {
+				branch, projection: project(ctx, branch), window: ctx.model.contextWindow,
+			});
 			if (messages) return { messages };
 		});
 

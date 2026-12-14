@@ -4,6 +4,7 @@ import { createCodexCompactExtension } from "../src/index.ts";
 import { loadCodexCompactConfig, validateConfig, type ExtensionConfig } from "../src/config.ts";
 import { canInstall, suffixBudget } from "../src/commit-policy.ts";
 import { buildSimpleProjection } from "../src/history-retention.ts";
+import type { historyTool } from "../src/history.ts";
 import { restoreWindowStateFromEntries } from "../src/token-window.ts";
 import { MEMORY_TOOL, type memoryTool } from "../src/working-memory.ts";
 import type { AgentLikeMessage, SessionEntryLike } from "../src/types.ts";
@@ -72,7 +73,7 @@ function fixture(config: Partial<ExtensionConfig> = {}, truncateFirst = 0, reaso
 	const execute = (input: Parameters<ReturnType<typeof memoryTool>["execute"]>[1]) =>
 		tools.get(MEMORY_TOOL)!.execute("call", input, undefined, undefined, ctx);
 	const nested = (input: Parameters<typeof execute>[0]) =>
-		tools.get("orion_history")!.execute("nested", input, undefined, undefined, ctx);
+		(tools.get("orion_history") as unknown as ReturnType<typeof historyTool>).execute("nested", input as Parameters<ReturnType<typeof historyTool>["execute"]>[1], undefined, undefined, ctx);
 	function apply(entries: any[]) {
 		if (host) host._applyBoundaryDrafts(sessionManager, entries);
 		else for (const e of entries) {
@@ -402,6 +403,146 @@ test("a disabled memory surface cannot be bypassed with nested calls or file ind
 	assert.equal(cut.type, "compaction");
 	assert.match(cut.summary, /<read-files>[^]*protected\.ts/);
 	assert.doesNotMatch(cut.summary, /<file-index>/);
+});
+
+test("inspect reads the committed batch for all pending pages without persisting a second meter", async () => {
+	const h = fixture({ foldPercent: 1 });
+	const old = h.observe("a".repeat(18_000));
+	const small = h.observe("still available ".repeat(40));
+	const calls = (["foldable", "folded"] as const).map((scope, i) => ({
+		type: "toolCall" as const, id: "report" + i, name: MEMORY_TOOL, arguments: { action: "inspect" as const, scope },
+	}));
+	const message = { role: "assistant" as const, stopReason: "toolUse", timestamp: Date.now(), content: calls };
+	const messageEntryId = h.add(message);
+	const toolResults = [];
+	const toolResultEntryIds = [];
+	for (const call of calls) {
+		const result = { ...await h.execute(call.arguments), role: "toolResult" as const, toolName: MEMORY_TOOL,
+			toolCallId: call.id, timestamp: Date.now() };
+		toolResults.push(result);
+		toolResultEntryIds.push(h.add(result));
+	}
+	assert.ok(toolResults[0].content[0].text.includes(old + " foldable"));
+	await h.boundary({ message, messageEntryId, toolResults, toolResultEntryIds });
+	h.add({ role: "system", content: "preserve system patch" });
+	const before = JSON.stringify(h.messages());
+	const sent = h.meter();
+	const live = sent.slice(-3).map((m: any) => m.content[0].text);
+	assert.ok(!live[0].includes(old + " foldable") && live[0].includes(small + " foldable"));
+	assert.ok(live[1].includes(old + " folded"));
+	assert.doesNotMatch(JSON.stringify(sent), /before boundary/);
+	assert.equal(JSON.stringify(sent).split("[ORION ctx").length, 2);
+	assert.equal(sent.at(-1).content, "preserve system patch");
+	assert.equal(JSON.stringify(h.messages()), before);
+	const redacted = structuredClone(h.messages());
+	redacted.at(-3).content[0].text = "redacted";
+	const patched = h.emit("context_with_system", { messages: redacted }).messages;
+	assert.equal(patched.at(-3).content[0].text, "redacted");
+	h.apply([{ type: "context_edit", targetId: toolResultEntryIds[1], replacement: { content: "private" } }]);
+	assert.equal(h.meter().at(-2).content[0].text, "private");
+});
+
+test("assistant preview is bounded to the visible text of a live candidate, not tool arguments or archives", async () => {
+	const h = fixture();
+	const id = h.add({ role: "assistant", stopReason: "stop", timestamp: 1, content: [
+		{ type: "thinking", thinking: "HIDDEN_REASONING" }, { type: "text", text: "   " },
+		{ type: "text", text: "中文👋\n\u202eheading " + "表".repeat(250) + "HIDDEN_TAIL" },
+	] });
+	h.user("Please consider the implementation independently.");
+	h.reply("ok");
+	const report = async () => (await h.execute({ action: "inspect" })).content[0].text;
+	const line = (await report()).split("\n").find(x => x.startsWith(id + " "))!;
+	assert.match(line, /assistant "中文👋 heading 表+…"/);
+	assert.doesNotMatch(line, /HIDDEN|\u202e/);
+	assert.ok(line.length < 150);
+	await h.request({ action: "fold", ids: [id] });
+	assert.doesNotMatch((await h.execute({ action: "inspect", scope: "folded" })).content[0].text, /heading|HIDDEN/);
+	h.apply([{ type: "context_edit", targetId: id, replacement: null }]);
+	assert.doesNotMatch(await report(), /heading|HIDDEN/);
+});
+
+test("follow-up meter verifies folds through a trailing system patch, without reordering messages", async () => {
+	const h = fixture();
+	const id = h.observe("old".repeat(400));
+	h.reply("done");
+	await h.request({ action: "fold", ids: [id] });
+	h.add({ role: "system", content: "patch" });
+	const wire = h.meter();
+	assert.equal(wire.at(-1).content, "patch");
+	assert.match(wire.at(-2).content.at(-1).text, /Fold verified: 1\/1/);
+	assert.doesNotMatch(JSON.stringify(h.messages()), /Fold verified/);
+});
+
+test("search returns original UTF-16 offsets, optional all hits, user browsing and structured pages", async () => {
+	const h = fixture();
+	const prefix = "İ👋" + "源".repeat(52);
+	const uid = h.user(prefix + "[MiX]...[mix]");
+	h.reply("not a user [MIX]");
+	const q = { action: "search", role: "user", query: "[MIX]", limit: 1 } as const;
+	const first = (await h.nested({ ...q, ignoreCase: true, allMatches: true })).structuredContent;
+	assert.ok(first.action === "search");
+	assert.deepEqual(first.hits, [{ id: uid, role: "user", matchOffset: prefix.length, snippetOffset: prefix.length - 48,
+		snippet: "源".repeat(48) + "[MiX]...[mix]" }]);
+	assert.equal(first.nextOffset, 1);
+	const second = (await h.nested({ ...q, ignoreCase: true, allMatches: true, offset: first.nextOffset })).structuredContent;
+	assert.ok(second.action === "search");
+	assert.equal(second.hits[0].matchOffset, prefix.length + 8);
+	assert.equal(second.nextOffset, undefined);
+	const single = (await h.nested({ ...q, ignoreCase: true })).structuredContent;
+	assert.equal(single.nextOffset, undefined);
+	assert.match((await h.execute(q)).content[0].text, /No matching/);
+	assert.match((await h.execute({ ...q, ignoreCase: true })).content[0].text, /match offset=55 snippet offset=7/);
+	const excerpt = (await h.nested({ action: "read", id: uid, offset: first.hits[0].snippetOffset! })).structuredContent;
+	assert.ok(excerpt.action === "read");
+	assert.equal(excerpt.text, first.hits[0].snippet);
+	const recent = (await h.nested({ action: "search", role: "user" })).structuredContent;
+	assert.ok(recent.action === "search");
+	assert.equal(recent.hits[0].id, uid);
+	assert.equal(recent.hits[0].matchOffset, undefined);
+	await assert.rejects(h.nested({ action: "search", role: "assistant" }));
+	await assert.rejects(h.nested({ action: "search", query: " " }));
+	h.apply([{ type: "context_edit", targetId: uid, replacement: null }]);
+	assert.deepEqual((await h.nested({ action: "search", role: "user" })).structuredContent, { action: "search", hits: [] });
+});
+
+test("files separate historical hosts, preserve canonical paths and paginate after local-first ordering", async () => {
+	const h = fixture();
+	const local = process.cwd() + "/src/ok.ts";
+	const remote = process.cwd() + "-other/src/ok.ts";
+	h.user("Keep both paths.");
+	h.observe("a".repeat(2000), false, "read", { path: local });
+	h.observe("b".repeat(2000), false, "edit", { path: remote });
+	h.reply("work".repeat(500));
+	await h.request({ action: "checkpoint", memory: "Done." });
+	const input = { action: "files", query: "OK.ts", ignoreCase: true, limit: 1 } as const;
+	const result = await h.nested(input);
+	const page = result.structuredContent;
+	assert.ok(page.action === "files");
+	assert.equal(page.total, 2);
+	assert.equal(page.inCwd, 1);
+	assert.equal(page.nextOffset, 1);
+	assert.deepEqual(page.files, [{ kind: "read", path: local, relativePath: "src/ok.ts" }]);
+	assert.match(result.content[0].text, /read "\.\/src\/ok.ts"/);
+	const next = await h.nested({ ...input, offset: page.nextOffset });
+	assert.ok(next.structuredContent.action === "files");
+	assert.deepEqual(next.structuredContent.files, [{ kind: "modified", path: remote }]);
+	assert.match(next.content[0].text, /modified \[outside\]/);
+	assert.equal(next.structuredContent.nextOffset, undefined);
+});
+
+test("multilingual savings estimates do not qualify more entries for automatic prefix edits", async () => {
+	const h = fixture({ foldPercent: 1 });
+	const id = h.observe("汉".repeat(2700));
+	h.reply("consumed");
+	const report = (await h.execute({ action: "inspect" })).content[0].text;
+	assert.match(report, /foldable ~20\d\d/);
+	assert.equal(await h.boundary(), undefined);
+	await h.request({ action: "fold", ids: [id] });
+	const part = (await h.nested({ action: "recall", id, limit: 10 })).structuredContent;
+	assert.ok(part.action === "recall");
+	assert.equal(part.totalChars, 2700);
+	assert.equal(part.text, "汉".repeat(10));
+	assert.equal(part.nextOffset, 10);
 });
 
 test("early folding uses its own scope threshold and no speculative model call", async () => {

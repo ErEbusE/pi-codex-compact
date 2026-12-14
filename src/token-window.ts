@@ -1,3 +1,4 @@
+import { Buffer } from "node:buffer";
 import { branchEdits, marker } from "./history.ts";
 import type {
 	AgentLikeMessage,
@@ -254,6 +255,22 @@ function estimateContentChars(content: string | readonly ContentPart[] | undefin
 	return chars;
 }
 
+/** Visible fold deltas only. UTF-8 bytes/4 is a rough multilingual proxy,
+ * not a tokenizer. Do not retune admission/retention thresholds or charge
+ * the next request for private reasoning that may not be replayed. */
+export function foldTextSize(message: AgentLikeMessage) {
+	if ((message.role !== "assistant" && message.role !== "toolResult") || !Array.isArray(message.content)) return;
+	let chars = 0;
+	let bytes = 0;
+	for (const part of message.content) {
+		if (message.role === "assistant" && part.type === "thinking") continue;
+		if (part.type !== "text" || typeof part.text !== "string") return;
+		chars += part.text.length;
+		bytes += Buffer.byteLength(part.text, "utf8");
+	}
+	return { chars, tokens: Math.ceil(bytes / 4) };
+}
+
 export function estimateMessageTokens(message: AgentLikeMessage): number {
 	let chars = 0;
 
@@ -394,10 +411,9 @@ function foldSavingsSinceUsage(
 		if (messages.length !== 1 || current.role !== original.role || !Array.isArray(current.content) ||
 			current.content.length !== 1 || current.content[0].type !== "text" ||
 			current.content[0].text !== marker(sourceEntry.id, kind)) return;
-		// Reasoning is not visible text and may not count toward the next input.
-		if (!Array.isArray(original.content)) return;
-		const visible = original.content.filter(p => p.type === "text");
-		saved += Math.max(0, Math.ceil(estimateContentChars(visible) / 4) - estimateMessageTokens(current));
+		const size = foldTextSize(original);
+		if (!size) return;
+		saved += Math.max(0, size.tokens - estimateMessageTokens(current));
 	}
 	return targets.size === 0 ? saved : undefined;
 }

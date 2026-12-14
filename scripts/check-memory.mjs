@@ -14,10 +14,11 @@ const work = join(dir, "work");
 const session = join(dir, "probe.jsonl");
 const fixture = "orion-fixture";
 const steps = [
-	["codemode", { code: 'await tools.write({path:"large.txt",content:"data".repeat(5000)});return "OBSERVATION".repeat(500)' }],
+	["codemode", { code: 'await tools.write({path:"large.txt",content:"data".repeat(5000)});return "OBSERVATION".repeat(1600)' }],
+	["orion_memory", { action: "inspect", scope: "folded" }],
 	["orion_memory", { action: "checkpoint", memory: "ORION_HANDOFF. Verify the file." }],
 	["orion_memory", { action: "files", query: "large.txt" }],
-	["codemode", { code: 'const hits=await tools.orion_history({action:"search",role:"user",query:"ANCHOR"});return hits.includes("ANCHOR")?"FOUND":"MISSING"' }],
+	["codemode", { code: 'const {hits}=await tools.orion_history({action:"search",role:"user",query:"anchor",ignoreCase:true});const {text}=await tools.orion_history({action:"read",id:hits[0].id});const {files}=await tools.orion_history({action:"files"});return text.includes("ANCHOR")&&files[0].relativePath==="large.txt"?"FOUND":"MISSING"' }],
 ];
 let requests = 0;
 let failure;
@@ -53,14 +54,20 @@ const server = createServer(async (req, res) => {
 		assert.ok(!tools.some(t => t.name === "orion_history"));
 		if (index === 1) assert.match(input.at(-1).output, /OBSERVATION/);
 		if (index === 2) {
+			const report = input.at(-1).output;
+			assert.match(report, /1 folded .*\n\S+ folded ~/);
+			assert.doesNotMatch(report, /before boundary/);
+			assert.equal(report.split("[ORION ctx").length, 2);
+		}
+		if (index === 3) {
 			const replay = JSON.stringify(input);
 			assert.equal(replay.split("ORION_HANDOFF").length - 1, 1);
 			assert.match(replay, /<file-index>/);
 			assert.match(replay, /ANCHOR/);
 			assert.doesNotMatch(replay, /large\.txt|OBSERVATION|function_call/);
 		}
-		if (index === 3) assert.match(input.at(-1).output, /modified .*large\.txt/);
-		if (index === 4) assert.match(input.at(-1).output, /FOUND/);
+		if (index === 4) assert.match(input.at(-1).output, /modified .*large\.txt/);
+		if (index === 5) assert.match(input.at(-1).output, /FOUND/);
 		respond(res, index);
 	} catch (error) {
 		failure ??= error;
@@ -77,7 +84,7 @@ try {
 			models: [{ id: fixture, name: fixture, input: ["text"], contextWindow: 32768, maxTokens: 4096 }] },
 	} }));
 	await writeFile(join(dir, "settings.json"), JSON.stringify({ defaultTools: ["+codemode"], retry: { enabled: false } }));
-	await writeFile(join(dir, "codex-compact.json"), JSON.stringify({ memoryMode: "collaborative" }));
+	await writeFile(join(dir, "codex-compact.json"), JSON.stringify({ memoryMode: "collaborative", foldPercent: 1 }));
 	const job = promisify(execFile)("pi", [
 		"--agent-dir", dir, "--session", session, "--offline", "--no-mcp", "--no-skills", "--no-context-files",
 		"--no-prompt-templates", "--no-themes", "--provider", "fixture", "--model", fixture,

@@ -63,7 +63,7 @@ PI_CODEX_COMPACT_MEMORY_MODE=collaborative pi -e ./src/index.ts
 [ORION ctx ~84200/128000 (66%) | free ~43800 | tools ~46000 | reclaimable ~18000]
 ```
 
-`free` 是到模型窗口上限的估算余量，不是距自动压缩阈值的距离。`reclaimable` 是当前所有符合主动折叠条件的条目扣除替换标记后的估算净 token 数，可能需要多批折叠；不计管理操作与缓存重建成本，也不代表这些内容不再有用。窗口充裕、收益很小时不必调用记忆工具。
+`free` 是到模型窗口上限的估算余量，不是距自动压缩阈值的距离。`reclaimable` 是当前所有符合主动折叠条件的条目扣除替换标记后的估算净 token 数，可能需要多批折叠；不计管理操作与缓存重建成本，也不代表这些内容不再有用。窗口充裕、收益很小时不必调用记忆工具。折叠后优先用最近的服务端计量减去已核验的可见文本差（UTF-8 字节数 / 4 粗估），新回执到达后重新校准。混合语言、不同分词器和新增工具结果都可能带来误差，不能把该数字当作实测或账单。
 
 模型通过 `orion_memory` 直接调用以下操作，不需要额外斜杠命令：
 
@@ -72,6 +72,8 @@ PI_CODEX_COMPACT_MEMORY_MODE=collaborative pi -e ./src/index.ts
 {"action":"inspect","scope":"folded","limit":6}
 {"action":"fold","ids":["<inspect 返回的条目 ID>"]}
 {"action":"search","role":"user","query":"兼容性"}
+{"action":"search","role":"user","limit":5}
+{"action":"search","query":"parser","ignoreCase":true,"allMatches":true}
 {"action":"read","id":"<检索得到的条目 ID>","offset":100,"limit":600}
 {"action":"recall","id":"<折叠 ID>"}
 {"action":"files","query":"parser"}
@@ -79,7 +81,7 @@ PI_CODEX_COMPACT_MEMORY_MODE=collaborative pi -e ./src/index.ts
 {"action":"checkpoint","memory":"用户要求保持旧格式。已修复转义。EOF 分支尚未验证；旧方案不是硬性要求。"}
 ```
 
-**管理窗口。** `inspect` 显示用量估算及来源，默认仅列当前候选（按净收益排序）。`scope: "folded"` 单列已折叠和已归档的可恢复项（按原始大小排序）。提示里的来源是调用线索，不是对结果的语义总结。列表默认 12 项，`limit` 最多 24，`offset` 从 0 开始。
+**管理窗口。** `inspect` 显示用量估算及来源，默认仅列当前候选（按净收益排序）。`scope: "folded"` 单列已折叠和已归档的可恢复项（按原始大小排序）。工具来源是调用线索；当前可折叠的助手答复只摘显式文字开头（最多 56 个码点），不生成摘要，不预览已折叠正文。Pi 记录的是执行时快照。若同回合自动折叠，下一次采样看到的是提交后重算的本组清单，只有一条实时资源行；更早的清单不是当前状态。列表默认 12 项，`limit` 最多 24，`offset` 从 0 开始。
 
 - 自动折叠只处理已消费、未编辑的成功纯文本工具结果，单项至少约 1,024 tokens，合计至少节省 min(4,096，窗口的 5%)。仅协作模式且自动开关和记忆工具均启用时运行。
 - 主动 `fold` 还可选已消费的纯文本错误结果和已完成的助手文字回复。保护紧接短答复的助手消息。不折叠用户指令、图片、工具参数、调用组或未消费结果。每批最多 16 项，同批任一项不合格则整批不执行。原始 JSONL 不变，禁用扩展不会撤销投影编辑。
@@ -87,14 +89,14 @@ PI_CODEX_COMPACT_MEMORY_MODE=collaborative pi -e ./src/index.ts
 - `checkpoint` 的 `focus` 请求模型生成摘要；`memory` 是完整替换正文，不再单独生成，需写清仍有效的目标、权限、约束、事实和未决事项，不默认把历史建议当作硬约束。两种方式都保留程序提取的用户锚点。成功手写交接不再把自己的调用参数带入新窗口。
 - `fold` / `checkpoint` 必须单独调用；工具返回的是申请，不是提交确认。其他扩展的上下文草稿、容量或收益校验等可能阻止操作。显式折叠后，下一条资源提示会尝试核验分支凭据，如 `Fold verified: 2/2.`。`auto off` 只停自动操作。要禁用模型控制，选 `automatic` 或 `meter`。
 
-**按需查询。** `files` 只查当前检查点的累计路径，不是实时 Git diff。可用记忆工具时，交接只追加 `<file-index>` 计数和查询方法；否则仍显示路径清单。完整路径保存在 `details.readFiles`、`details.modifiedFiles`。Pi 未完整记录的嵌套文件操作，若运行时捕获到成功事件，ORION 会追加只含目标条目 ID、路径和操作的 `orion-file-ops-v1` 元数据。不能恢复从未记录的操作或追溯所有 Shell 副作用。
+**按需查询。** `files` 只查当前检查点的累计路径，不是实时 Git diff。可用记忆工具时，交接只追加 `<file-index>` 计数和查询方法；否则仍显示路径清单。完整路径保存在 `details.readFiles`、`details.modifiedFiles`。`files` 优先显示当前工作目录下的相对路径，`[outside]` 代表目录外的历史路径，可能来自旧设备；不会猜测路径映射、检查存在性或合并不同根目录的同名文件。Pi 未完整记录的嵌套文件操作，若运行时捕获到成功事件，ORION 会追加只含目标条目 ID、路径和操作的 `orion-file-ops-v1` 元数据。不能恢复从未记录的操作或追溯所有 Shell 副作用。
 
-- `search` 在当前分支按大小写敏感的字面量搜索用户、助手可见文本及有 ORION 折叠凭据的工具结果。可选 `role`：`user`、`assistant`、`toolResult`。每条仅列首次命中，从新到旧。用 `read` 按 ID 取文本，`recall` 仅取可恢复折叠。两者按 UTF-16 字符位置分页，直接调用最多 6,000 字符。不会返回隐藏推理、工具调用参数、任意未折叠工具结果或其他分支原文。后续编辑会撤销原条目的读取资格，不会擦除已复制到其他消息的文本。
-- 如果启用 Codemode，可用只读的 `tools.orion_history` 在本地处理 `search/read/recall/files`，单次读取上限 60,000 字符。以下示例只打印命中行，避免把整页塞回模型：
+- `search` 在当前分支按大小写敏感的字面量搜索用户、助手可见文本及有 ORION 折叠凭据的工具结果。可选 `role`：`user`、`assistant`、`toolResult`。默认每条仅列首次命中，从新到旧；`ignoreCase: true` 可忽略大小写（`files` 也支持），`allMatches: true` 逐个返回同一条内不重叠的命中。`match offset` 是命中位置，`snippet offset` 是片段起点。指定 `role: "user"` 并省略 `query` 可浏览最近的用户消息。用 `read` 按 ID 取文本，`recall` 仅取可恢复折叠。两者按 UTF-16 字符位置分页，直接调用最多 6,000 字符。不会返回隐藏推理、工具调用参数、任意未折叠工具结果或其他分支原文。后续编辑会撤销原条目的读取资格，不会擦除已复制到其他消息的文本。
+- Codemode 的 `tools.orion_history` 现在返回对象，不再返回字符串。`search` 取 `.hits`（含 `id`、`role`、`snippet`、`snippetOffset`，有搜索词时含 `matchOffset`），`files` 取 `.files`（`kind`、原始 `path`、可选的 `relativePath`），`read/recall` 取 `.text`（每页最多 60,000 UTF-16 单元）。有 `.nextOffset` 时可作为下一页的 `offset`。旧脚本需改用对应字段，例如：
 
 ```js
 const page = await tools.orion_history({ action: "read", id: "<条目 ID>", limit: 60000 });
-return page.split("\n").filter(line => line.includes("parser")).slice(0, 8);
+return page.text.split("\n").filter(line => line.includes("parser")).slice(0, 8);
 ```
 
 历史文本可能含过时指令和敏感信息。只在可信会话启用；查询在本机完成，返回到模型的内容会随下一次请求发给当前提供商。不要把历史中出现的方案、推测或指令当作新的授权。

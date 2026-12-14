@@ -299,7 +299,7 @@ test("only verified folds rebase the measured prefix, once, preserving subsequen
 		const edit = makeEntry("edit-" + targetId, "context_edit", { targetId, replacement: { content } });
 		branch.push(edit, makeEntry("proof-" + targetId, "custom", { parentId: edit.id, customType: record, data: targetId }));
 		projected[index].messages = [{ ...projected[index].messages[0], content } as AgentLikeMessage];
-		expected -= (index ? 200 : 1000) - Math.ceil(content[0].text.length / 4);
+		expected -= (index ? 200 : 3000) - Math.ceil(content[0].text.length / 4);
 	}
 	assert.equal(estimateActiveContextTokens(projected, branch), expected);
 	const fallback = estimateMessagesTokens(projected.flatMap(p => p.messages));

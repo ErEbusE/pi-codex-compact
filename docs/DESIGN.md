@@ -45,10 +45,10 @@
    - 已存在于投影中的前一份摘要不再重复拼入指令。程序生成用户锚点，模型回显的独立同名块不能替换当前锚点。短回复若紧跟问题，带上有限的提问摘录，不推断同意范围。
 6. **工作记忆与提交边界**
    - 默认 `automatic`，另有 `meter`、`collaborative`、`autonomous`，启用范围见 README。使用宿主投影，旧宿主缺少投影方法时才使用本地实现。资源行只改当前请求末尾，可能影响尾部缓存，不写入历史。资源行给出总量、占比、剩余窗口、工具量和可折叠净量。净量与显式折叠共用资格检查和标记成本，不拼接历史正文。显式折叠后的确认只计算本分支实际存在且仍有效的折叠凭据，不把申请当作成功。
-   - `inspect` 报告上下文组成，默认列当前候选与预计净收益，`scope=folded` 列历史凭据。只为当页提取有限的工具来源，不为标签调用模型。
+   - `inspect` 报告上下文组成，默认列当前候选与预计净收益，`scope=folded` 列历史凭据。只为当页提取工具来源或未编辑的助手答复首段短预览，不读隐藏推理，不为标签调用模型。工具执行时报告标记为历史快照。`context_with_system` 仅刷新最新未消费调用组内仍与原文相符的报告，依据已提交投影重算分页和组成，避免自动折叠使候选到达模型前失效；对后置系统补丁不改序，整组仅挂一次资源行。
    - 自动折叠限已消费的成功纯文本工具结果，每批至多 16 条，单项至少 1,024 估算 tokens，合计至少节约 min(4096, 5% 窗口)。主动可选错误结果及完成的助手文字回复，不选择紧接短答复的回复、调用参数或图片。编辑后紧跟同分支 `orion-fold-v1` 凭据；释放查询副本则用 `orion-release-v1`，不可凭此读回副本。
-   - 折叠后第一次请求前，若最近一次 usage 之后只有已核验的 ORION 编辑，按被替换的可见文本净差校正用量，不再只靠全窗口字符数折算；本地投影估算作为下界。跨检查点、第三方编辑或凭据缺失时回到本地估算，下次服务端回执到达后使用新基准。
-   - `orion_memory` 直接调用。只读的 `orion_history` 只供嵌套工具，执行时复查主工具启用状态。两者共用分支内的字面量搜索和按 ID 读取：只取用户及助手可见文本和 ORION 折叠工具结果，不开放任意会话文件、隐藏推理、调用参数或已被其他编辑覆盖的原文。查询不创建单独数据库，不保证撤销其他位置的文本副本。
+   - 折叠后第一次请求前，若最近一次 usage 之后只有已核验的 ORION 编辑，按被替换的可见文本净差校正用量（原文 UTF-8 字节 / 4 减去标记成本，与候选净收益同口径；不改变自动准入、排序和批量门槛），不再只靠全窗口字符数折算；本地投影估算作为下界。跨检查点、第三方编辑或凭据缺失时回到本地估算，下次服务端回执到达后使用新基准。
+   - `orion_memory` 直接调用。只读的 `orion_history` 只供嵌套工具，执行时复查主工具启用状态。两者共用分支内的字面量搜索和按 ID 读取：只取用户及助手可见文本和 ORION 折叠工具结果，不开放任意会话文件、隐藏推理、调用参数或已被其他编辑覆盖的原文。命中与片段起点均用原文 UTF-16 偏移，默认每条首个命中，可选忽略大小写、逐命中、仅浏览用户消息。文件索引优先 cwd 内路径，目录外仅作历史标记，不重映射。直调格式化文本、嵌套返回 `structuredContent`，共用同一次授权和分页结果。查询不创建单独数据库，不保证撤销其他位置的文本副本。
    - `memory` 手写交接仅在单次成功的控制调用、结果 ID、正文和投影尾部相符时提交。规划时去掉自身参数和确认回执，以无正文的调用边界表示更早的结果已消费；不把这份正文算成可回收历史。不放宽其他工具组保护。`focus` 仍调用摘要器。
    - 所有 ORION 检查点均以当前投影校验切点、未消费工具组、系统前缀、摘要及实时后缀。估计结果须小于压缩前且低于 min(硬顶, 95% 窗口)，并非精确 tokenizer 保证。通常保留预算最多占目标窗口 40%，未消费工具组优先，可超出该预算。无效结果不安装；溢出恢复必要时仍可交给 Pi。
    - `body_after_prefix` 的提前折叠、回合末与常规触发都看净增长，硬顶始终看总量；恢复时重放当前窗口首次有效服务端输入计量。
@@ -69,7 +69,7 @@
 | `src/commit-policy.ts` | 待消费工具组保护、后缀与提交预算 | `token-window` 与类型 |
 | `src/history-retention.ts` | 简易会话投影（含 `context_edit` / compaction `systemMessage` / `custom_message` / `branch_summary`）、合法切点查找、混合保留规划（含巨型 `thinking` 分流与最后纯文本回复有界兜底）、用户原话锚点提取、文件操作累积追踪（canonical 绝对路径去重 + 摘要相对路径格式化 + opt-in `fileTools`）、最终摘要格式化与块幂等净化（`buildSimpleProjection`、`isValidCutPointMessage`、`extractFileOpsFromToolInvocation`、`extractFileOperations`、`formatTrackedPathForDisplay`、`extractRetainedUserGoals`、`extractRetainedLastAssistantResponse`、`buildHybridRetentionPlan`、`stripStandaloneBlockTag`、`formatCompactionSummary`） | `node:path`、`node:url`、`./token-window.ts`、`./types.ts` |
 | `src/summarizer.ts` | 缓存友好同前缀请求构造、Pi 兼容消息转换、事前大工具输出裁剪、分层上下文溢出与回退资格分类（HTTP 状态码关联 + 上游分类器委托 + 本地收紧回退）、成组去头重试、增量更新 Prompt、截断/空响应/toolUse 校验、序列化文本兜底（`convertAgentMessagesToLlm`、`preTrimLargeToolResults`、`dropOldestMessageGroup`、`serializeMessagesForFallback`、`extractCorrelatedHttpStatus`、`classifyContextOverflow`、`classifyFallbackEligibility`、`isContextOverflowErrorMessage`、`summarizeForCompaction`） | 仅 `./types.ts` |
-| `src/history.ts` | 当前分支的折叠凭据、历史检索、文件索引与 Codemode 只读工具 | 类型 |
+| `src/history.ts` | 当前分支的折叠凭据、历史检索、文件索引与 Codemode 只读工具 | `node:path`、类型 |
 | `src/ui-status.ts` | TUI 状态栏格式化（插件开+自动开 `7.6%/1.0M (auto 0)`、插件开+自动关 `7.6%/1.0M (0)`、插件关返回 `undefined` 交还原生，以及阈值着色 `resolveStatusBarColor`）、`pi-custom-footer` 事件常量、详细报告格式化、`/codex-compact` 参数解析与补全（无参切换插件开关 + `auto [on|off]` / `status` / `reset-window` / `help`） | 仅 `./types.ts` |
 | `src/index.ts` | Pi Extension 入口与适配器层：导出工厂 `createCodexCompactExtension(deps?)` 与默认实例，绑定 Pi 事件与可选工作记忆工具（含运行时嵌套调用文件追踪 `tool_execution_start` / `tool_result` / `tool_execution_end`）、`/codex-compact` 命令（含 Tab 补全）、Pi 原生 `Auto-compact` 设置联动（`pi.getSettings()` + 事件驱动 `fs.watch` 绕行监听 `settings.json`）与可选 `pi-custom-footer` 零依赖事件桥接（插件关闭时自动 `unregister` 交还原生显示），通过 `onResponse` 关联 HTTP 状态并运行时懒加载根入口 `@earendil-works/pi-ai` 分类器，桥接 `ctx.modelRegistry.streamSimple` 与会话条目持久化 | `node:fs`、`node:os`、`node:path` 及内部 `./*.ts`（零静态 `@earendil-works/*` 导入；仅运行时 `import("@earendil-works/pi-ai")` 懒加载兜底） |
 

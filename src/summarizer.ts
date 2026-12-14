@@ -510,6 +510,24 @@ function hasSubstantiveAssistantContent(parts: readonly ContentPart[]): boolean 
 	return false;
 }
 
+/** Never report partial summaries or raw provider errors in a truncation warning. */
+export class SummaryTruncatedError extends Error {
+	readonly reasoningOnly: boolean;
+	readonly counts: string;
+
+	constructor(path: string, msg: AssistantLikeMessage, primary?: string) {
+		// Pi exposes this optional subset of output on some providers only.
+		const reasoning = msg.usage && "reasoning" in msg.usage ? msg.usage.reasoning : undefined;
+		const reported = typeof reasoning === "number" && Number.isSafeInteger(reasoning) && reasoning >= 0
+			? reasoning : undefined;
+		const textChars = extractAssistantText(msg).length;
+		const counts = `output=${msg.usage?.output ?? "unknown"}, reasoning=${reported ?? "unknown"}, textChars=${textChars}`;
+		super(`${path} was truncated (stopReason: length; ${counts}${primary ? `; primary=${primary}` : ""}). Incomplete checkpoint not installed.`);
+		this.reasoningOnly = textChars === 0 && (reported ?? 0) > 0;
+		this.counts = counts;
+	}
+}
+
 function buildInstructionText(previousSummary?: string, customInstructions?: string, inHistory = false): string {
 	const sections: string[] = [];
 	const trimmedPrevious = previousSummary?.trim();
@@ -1407,7 +1425,7 @@ export async function summarizeForCompaction(input: SummarizeInput): Promise<Sum
 							continue;
 						}
 					}
-					primaryError = new Error("Compaction summary was truncated (stopReason: length)");
+					primaryError = new SummaryTruncatedError("Compaction summary", response);
 					break;
 				}
 
@@ -1539,7 +1557,9 @@ export async function summarizeForCompaction(input: SummarizeInput): Promise<Sum
 		],
 		sessionId: input.sessionId,
 		cacheRetention: "none",
-		reasoning: input.thinkingLevel,
+		// Only lower effort on the existing retry when reasoning ran but no text emerged.
+		reasoning: primaryError instanceof SummaryTruncatedError && primaryError.reasoningOnly &&
+			["medium", "high", "xhigh"].includes(input.thinkingLevel ?? "") ? "low" : input.thinkingLevel,
 		signal: input.signal,
 	};
 
@@ -1558,7 +1578,9 @@ export async function summarizeForCompaction(input: SummarizeInput): Promise<Sum
 	}
 
 	if (fallbackResponse.stopReason === "length") {
-		throw new Error("Fallback compaction summary was truncated (stopReason: length)");
+		const primary = primaryError instanceof SummaryTruncatedError
+			? `length (${primaryError.counts})` : primaryError ? "other failure" : "not attempted";
+		throw new SummaryTruncatedError("Fallback compaction summary", fallbackResponse, primary);
 	}
 
 	if (fallbackResponse.stopReason === "error") {

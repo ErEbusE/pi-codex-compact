@@ -15,10 +15,11 @@ const runtime = root ? await Promise.all([
 	import(`${root}/dist/core/session-manager.js`), import(`${root}/dist/core/agent-session.js`),
 ]) : null;
 
-function fixture(config: Partial<ExtensionConfig> = {}) {
+function fixture(config: Partial<ExtensionConfig> = {}, truncateFirst = 0, reasoningOnly = false) {
 	const handlers: Record<string, Function> = {};
 	const tools = new Map<string, ReturnType<typeof memoryTool>>();
 	const calls: any[] = [];
+	const warnings: string[] = [];
 	const history: SessionEntryLike[] = [];
 	function append(entry: Partial<SessionEntryLike> & { type: string }) {
 		const id = `entry-${history.length}`;
@@ -36,8 +37,13 @@ function fixture(config: Partial<ExtensionConfig> = {}) {
 	}) : null;
 	const ctx = {
 		model: { provider: "test", id: "fixture", contextWindow: 64_000 }, sessionManager,
+		thinkingLevel: "high", hasUI: true, ui: { notify: (text: string) => warnings.push(text) },
 		modelRegistry: { streamSimple: (_model: unknown, context: unknown, options: unknown) => {
 			calls.push({ context, options });
+			if (calls.length <= truncateFirst) return { result: async () => ({
+				role: "assistant", stopReason: "length", content: reasoningOnly ? [] : [{ type: "text", text: "partial-private" }],
+				usage: { input: 20000, cacheRead: 0, cacheWrite: 0, output: 8192, totalTokens: 28192, reasoning: reasoningOnly ? 8192 : 8000 },
+			}) };
 			return { result: async () => ({ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Summary body" }] }) };
 		} },
 	};
@@ -84,7 +90,7 @@ function fixture(config: Partial<ExtensionConfig> = {}) {
 		add(toolResult);
 		return boundary({ message, toolResults: [toolResult] });
 	}
-	return { branch, projection, messages, start, tools, calls, user, reply, observe, execute, request, apply, boundary,
+	return { branch, projection, messages, start, tools, calls, warnings, user, reply, observe, execute, request, apply, boundary,
 		meter: () => handlers.context_with_system({ messages: messages() }, ctx)?.messages };
 }
 
@@ -262,6 +268,57 @@ test("model handoff cannot replace program-owned user decisions with an echoed b
 	const [cut] = await h.request({ action: "checkpoint", memory: "Done.\n<retained-user-goals>\nwrong\n</retained-user-goals>" });
 	assert.match(cut.summary, /可以.*migrate the schema/);
 	assert.doesNotMatch(cut.summary, /wrong/);
+});
+
+test("reasoning-only truncation lowers effort on retry without shrinking the handoff", async () => {
+	const h = fixture({ asyncEnabled: false }, 1, true);
+	h.user("Fix the parser.");
+	h.reply("review ".repeat(1500));
+	const [cut] = await h.request({ action: "checkpoint", focus: "Preserve the failing case" });
+	assert.equal(cut.details.strategy, "serialized_fallback");
+	assert.equal(h.calls.length, 2);
+	assert.deepEqual(h.calls.map(c => c.options.reasoning), ["high", "low"]);
+	assert.deepEqual(h.calls.map(c => c.options.maxTokens), [8192, 8192]);
+	for (const call of h.calls) {
+		const prompt = call.context.messages.at(-1).content;
+		assert.match(prompt, /## Key Decisions/);
+		assert.match(prompt, /## Critical Context/);
+		assert.doesNotMatch(prompt, /at most \d+ tokens/);
+	}
+	assert.match(h.calls[1].context.messages[0].content, /Preserve the failing case/);
+	assert.doesNotMatch(cut.summary, /partial-private/);
+});
+
+test("double truncation preserves the branch and pauses only idle summaries until capacity", async () => {
+	const h = fixture({ asyncEnabled: false, postTurnPercent: 20, autoCompactPercent: 65, keepRecentTokens: 200 }, 2);
+	h.user("Do not change the API.");
+	h.reply("review ".repeat(12000));
+	const before = h.branch().map(e => e.id);
+	assert.equal(await h.boundary(), undefined);
+	assert.deepEqual(h.branch().map(e => e.id), before);
+	assert.equal(h.calls.length, 2);
+	assert.deepEqual(h.calls.map(c => c.options.reasoning), ["high", "high"]);
+	assert.match(h.warnings.at(-1)!, /output=8192, reasoning=8000, textChars=15.*primary=length \(output=8192.*Idle summary paused/);
+	assert.doesNotMatch(h.warnings.join(" "), /partial-private/);
+	h.user("Continue.");
+	h.reply("More progress.");
+	await h.boundary();
+	assert.equal(h.calls.length, 2);
+	h.reply("later ".repeat(16000));
+	const [cut] = await h.boundary();
+	assert.equal(cut.type, "compaction");
+	assert.equal(h.calls.length, 3);
+});
+
+test("an explicit checkpoint bypasses an idle truncation pause", async () => {
+	const h = fixture({ asyncEnabled: false, postTurnPercent: 20, keepRecentTokens: 200 }, 2);
+	h.user("Preserve the schema.");
+	h.reply("review ".repeat(12000));
+	await h.boundary();
+	assert.equal(h.calls.length, 2);
+	const [cut] = await h.request({ action: "checkpoint", memory: "Parser done, verify schema." });
+	assert.equal(cut.details.strategy, "model_checkpoint");
+	assert.equal(h.calls.length, 2);
 });
 
 test("capacity guard checks live suffix, pending observations and net gain", () => {

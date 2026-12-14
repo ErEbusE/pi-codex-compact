@@ -21,6 +21,8 @@
    - **Pi v1.6.1 协议对齐**：`bashExecution`（含 `fullOutputError` 截断提示）、`custom`、`branchSummary`、`compactionSummary` 的 LLM 转换格式与 Pi v1.6.1 `convertToLlm` 保持一致，避免前缀分叉。
 2. **分层防超窗退化（Pre-Trim + Overflow Recovery + Serialized Fallback）**
    - **事前尾部裁剪（`preTrimLargeToolResults`）**：计入系统消息（含 `sections` / `toolsAdded`）、工具定义、总结指令与 `summaryOutputReserveTokens` 开销；超出预算时从最新到最旧优先将超大 `toolResult` 替换为占位文本（绝不用更长占位文本替换短结果），尽量保住前半段缓存前缀。
+   - **交接内容与输出预算分离**：首次交接使用原有结构；更新时将原检查点与新进展、决策依据、验证结果合并，移除已经失效的信息。既不按固定正文长度筛选事实，也不以“下一步是否用到”代替跨阶段约束。当前窗口的用户锚点有预算限制，不能替代前一份摘要中的有效历史。
+   - **生成截断与输入超窗分开处理**：拒绝安装 `length` 残片；仅主摘要截断且无可见文本、返回了正数推理 token 时，在既有备用请求把 medium/high/xhigh 降至 low，不增加请求。最终截断警报包含可用的输出、推理用量和可见字符数（推理可能是输出的子集，不能相加），不回显残片。同一会话、模型和窗口暂停已失败的空闲提前摘要，不禁用折叠、手动、常规容量、降窗或硬顶触发。正常停止和结构完整无法证明语义保真，必须用冻结状态续做实验验证。
    - **超窗恢复优先级**：
      - 当 `fallbackToSerializedTranscript: true`（默认）时，若同前缀请求遇到上下文溢出（或被 Provider 拒绝 / 返回截断或空摘要），直接切到覆盖完整 `messagesToSummarize` 的 `serialized_fallback`，避免静默丢弃最早历史；
      - 当 `fallbackToSerializedTranscript: false` 时，遇到上下文溢出才触发最多 `maxOverflowDropRetries` 次**成组去头重试（`dropOldestMessageGroup`）**——保留前置 `system` 消息，成对移除 `assistant(toolCall)` 与对应 `toolResult`，并确保剩余对话以 `role: "user"` 开头，防止 400 协议错误。

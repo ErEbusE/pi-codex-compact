@@ -28,7 +28,7 @@ import {
 	extractFileOpsFromToolInvocation,
 	formatCompactionSummary,
 } from "./history-retention.ts";
-import { summarizeForCompaction } from "./summarizer.ts";
+import { SummaryTruncatedError, summarizeForCompaction } from "./summarizer.ts";
 import {
 	WINDOW_STATE_CUSTOM_TYPE,
 	advanceWindowState,
@@ -199,6 +199,8 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 		let lastStatus: ContextWindowStatus | undefined = undefined;
 		let activeCompactionToken: symbol | null = null;
 		let sessionEpoch = 0;
+		// Do not re-pay for a truncated idle handoff on every subsequent user reply.
+		let truncatedIdleWindow: string | undefined;
 
 		// Bounded per-session runtime tracking for nested tool calls (e.g. codemode >8 KiB writes).
 		const nestedParentMap = new Map<string, string>();
@@ -1295,6 +1297,13 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 				refreshStatus(ctx, active, { usageUnknown: hasUnconfirmedPostCompactionUsage(projection, branch) });
 				return;
 			}
+			// Explicit checkpoints, regular capacity limits and downshifts still run.
+			const idleOnly = !request && decision.action === "post_turn_compact";
+			const windowKey = `${epoch}:${windowState.windowNumber}:${formatModelKey(model)}`;
+			if (idleOnly && truncatedIdleWindow === windowKey) {
+				refreshStatus(ctx);
+				return;
+			}
 			// A finished speculative job is an optimization, not a trigger.
 			if (!request && !downshift) {
 				if (!mid && !waited && asyncCompactor.hasInFlight()) {
@@ -1338,7 +1347,11 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 				}
 				return buildBoundaryCompactionResult(entries, result, ctx);
 			} catch (error) {
-				if (!isAbortError(error)) notify(ctx, `ORION checkpoint failed: ${error instanceof Error ? error.message : String(error)}`, "warning");
+				if (isAbortError(error) || epoch !== sessionEpoch || ctx.signal?.aborted) return;
+				const pause = idleOnly && error instanceof SummaryTruncatedError;
+				if (pause) truncatedIdleWindow = windowKey;
+				notify(ctx, `ORION checkpoint failed: ${error instanceof Error ? error.message : String(error)}` +
+					(pause ? " Idle summary paused for this window; explicit and capacity triggers remain active." : ""), "warning");
 			} finally {
 				if (activeCompactionToken === lock) activeCompactionToken = null;
 			}
@@ -1450,6 +1463,7 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 							break;
 						}
 						case "reset-window": {
+							truncatedIdleWindow = undefined;
 							windowState = {
 								...windowState,
 								prefillBaselineTokens: null,

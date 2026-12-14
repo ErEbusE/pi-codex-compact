@@ -1219,6 +1219,43 @@ describe("summarizeForCompaction", () => {
 		);
 	});
 
+	it("keeps the original merge instructions and reasoning on direct or unrelated fallback", async () => {
+		const previousSummary = "## Key Decisions\nKeep wire format v1 until the importer is migrated.\n" +
+			"## Progress\n### Done\n- Verified the rollback path in src/import.ts.";
+		const messages = [userMsg("Importer migration deferred; fix the parser first.")];
+		for (const mode of ["direct", "rejected", "no-usage", "zero-reasoning"]) {
+			const calls: SummaryModelRequest[] = [];
+			const summary = "## Goal\n" + "Milestone details. ".repeat(700) + "\n## Critical Context\nKeep v1.";
+			const result = await summarizeForCompaction({
+				model: BASE_MODEL, activeMessages: messages, messagesToSummarize: messages,
+				previousSummary, thinkingLevel: "high", customInstructions: "Check parser compatibility.",
+				config: makeConfig({ cacheFriendlyPrefix: mode !== "direct" }),
+				runModel: async req => {
+					calls.push(req);
+					if (mode === "direct" || calls.length === 2) return assistantTextMsg(summary);
+					if (mode === "rejected") return assistantTextMsg("", {
+						stopReason: "error", errorMessage: "Provider rejected tool_choice: none with tools array",
+					});
+					const usage = mode === "zero-reasoning" ? {
+						input: 5000, output: 4000, totalTokens: 9000, cacheRead: 0, cacheWrite: 0, reasoning: 0,
+					} : undefined;
+					return assistantTextMsg("", { stopReason: "length", usage });
+				},
+			});
+			assert.equal(result.strategy, "serialized_fallback");
+			assert.equal(result.summary, summary);
+			assert.equal(calls.length, mode === "direct" ? 1 : 2);
+			for (const req of calls) {
+				assert.equal(req.reasoning, "high");
+				const prompt = String(req.messages.at(-1)!.content);
+				assert.ok(prompt.includes(previousSummary));
+				assert.ok(prompt.includes("Check parser compatibility."));
+				assert.ok(prompt.includes("All completed milestones"));
+				assert.doesNotMatch(prompt, /at most \d+ tokens/);
+			}
+		}
+	});
+
 	it("respects AbortSignal and never falls back on abort", async () => {
 		const activeMessages: AgentLikeMessage[] = [userMsg("Hello")];
 

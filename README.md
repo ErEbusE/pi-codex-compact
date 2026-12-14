@@ -82,6 +82,13 @@ PI_CODEX_COMPACT_MEMORY_MODE=collaborative pi -e ./src/index.ts
 - `fold` / `checkpoint` 要单独调用；工具返回的是申请，不是提交确认。分支变化、其他扩展已有上下文草稿、预算不够或摘要无净收益会阻止提交。显式折叠结果位于请求末尾时，下一条资源提示会给出分支核验结果，如 `Fold verified: 2/2.`，无需例行轮询。缺少确认或需查明细时可用 `inspect`。`auto off` 只停自动操作，不禁止模型显式请求；要禁用模型控制，选 `automatic` 或 `meter`。
 - 不向第三方分类服务发送消息。对紧跟助手提问的短回复保留原话和带归属的提问摘录，这是启发式规则，不是授权判定。
 
+### 检查点截断时
+
+ORION 沿用原有的结构化交接和增量合并提示；不另设可见正文的固定字数或 token 目标。`summaryOutputReserveTokens` 是请求预算，不是决定哪些工作历史值得保留的标准。
+
+`stopReason: length` 表示生成未完整结束，不代表原会话已被截断。ORION 拒绝安装该残片。仅当主摘要因长度终止、没有可见正文且服务端报告了推理用量时，已有的序列化重试才会把 medium/high/xhigh 降为 low，为正文留出空间。其他情形沿用原推理档，不更改主任务。
+若空闲回合摘要最终仍截断，同一窗口暂停这一项提前摘要，避免每次回复后反复付费。折叠、显式请求及正常容量保护仍可运行。可先查看 `/codex-compact status`，在需要时用明确的简短交接或指定重点后再尝试，不必仅为该警报重开会话。
+
 ## 配置
 
 配置按以下顺序合并，后者覆盖前者：
@@ -149,7 +156,7 @@ PI_CODEX_COMPACT_MEMORY_MODE=collaborative pi -e ./src/index.ts
 | `preTrimToolResultMaxChars` | `8000` | 事前裁剪超大工具结果的字符阈值 |
 | `maxOverflowDropRetries` | `8` | 总结请求上下文溢出时的最大去头重试次数 |
 | `fallbackToSerializedTranscript` | `true` | 同前缀请求失败时是否回退到序列化 transcript |
-| `summaryOutputReserveTokens` | `8192` | 摘要预留及请求输出上限（正数时还受模型上限和半窗口限制） |
+| `summaryOutputReserveTokens` | `8192` | 摘要预留及请求输出上限（正数时还受模型上限和半窗口限制；部分 API 的推理与可见文本共享此限额） |
 | `showStatus` | `true` | 是否在 TUI 状态栏显示压缩状态 |
 | `fileTools` | `[]` | 可选的自定义本地 / MCP 文件工具精确白名单（`name` / `operation` / `pathArgument` / 可选 `baseDir`） |
 

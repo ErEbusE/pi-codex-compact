@@ -84,13 +84,13 @@ function fixture(config: Partial<ExtensionConfig> = {}, truncateFirst = 0, reaso
 	async function request(input: Parameters<typeof execute>[0]) {
 		const message = { role: "assistant" as const, stopReason: "toolUse", timestamp: Date.now(),
 			content: [{ type: "toolCall" as const, name: MEMORY_TOOL, id: "call", arguments: input }] };
-		add(message);
+		const messageEntryId = add(message);
 		const result = await execute(input);
 		const toolResult = { ...result, toolName: MEMORY_TOOL, toolCallId: "call", role: "toolResult" as const, timestamp: Date.now() };
-		add(toolResult);
-		return boundary({ message, toolResults: [toolResult] });
+		const resultId = add(toolResult);
+		return boundary({ message, toolResults: [toolResult], messageEntryId, toolResultEntryIds: [resultId] });
 	}
-	return { branch, projection, messages, start, tools, calls, warnings, user, reply, observe, execute, request, apply, boundary,
+	return { branch, projection, messages, start, tools, calls, warnings, user, reply, observe, add, execute, request, apply, boundary,
 		meter: () => handlers.context_with_system({ messages: messages() }, ctx)?.messages };
 }
 
@@ -233,8 +233,41 @@ test("autonomous mode allows direct handoff without a summary request and keeps 
 	assert.match(checkpoint.summary, /Continue with parser tests/);
 	assert.equal(checkpoint.details.strategy, "model_checkpoint");
 	assert.equal(h.calls.length, 0);
-	assert.equal(h.messages().at(-1).role, "toolResult");
+	assert.doesNotMatch(JSON.stringify(h.messages().filter((m: any) => m.role === "assistant")), /Continue with parser/);
 	assert.match((await h.execute({ action: "recall", id })).content[0].text, /observation/);
+});
+
+test("successful handoff consumes exactly its own control pair; the raw branch remains intact", async () => {
+	const h = fixture();
+	h.user("Do not change the API.");
+	h.reply("work ".repeat(800));
+	const memory = "Continue with parser tests.";
+	const [cut] = await h.request({ action: "checkpoint", memory });
+	assert.equal(cut.firstKeptEntryId, null);
+	assert.deepEqual(h.messages().filter((m: any) => m.role !== "system").map((m: any) => m.role), ["compactionSummary"]);
+	assert.equal(JSON.stringify(h.messages()).split(memory).length - 1, 1);
+	assert.ok(h.branch().some(e => e.message?.role === "assistant" && JSON.stringify(e.message).includes(memory)));
+	h.start();
+	assert.equal(JSON.stringify(h.messages()).split(memory).length - 1, 1);
+});
+
+test("a parallel call or a stale checkpoint event cannot discard pending results", async () => {
+	for (const stale of [false, true]) {
+		const h = fixture({ memoryMode: "autonomous" });
+		h.user("Preserve the schema");
+		h.reply("text ".repeat(1200));
+		const input = { action: "checkpoint", memory: "Handoff." } as const;
+		const call = { type: "toolCall" as const, name: MEMORY_TOOL, id: "call", arguments: input };
+		const message = { role: "assistant" as const, stopReason: "toolUse", timestamp: Date.now(),
+			content: stale ? [call] : [call, { ...call, id: "second" }] };
+		h.add(message);
+		const result = { ...await h.execute(input), role: "toolResult" as const, toolName: MEMORY_TOOL,
+			toolCallId: call.id, timestamp: Date.now() };
+		h.add(result);
+		if (stale) h.observe("never drop");
+		assert.equal(await h.boundary({ message, toolResults: [result] }), undefined);
+		assert.equal(h.branch().some(e => e.type === "compaction"), false);
+	}
 });
 
 test("focused checkpoint uses the summarizer; nonsensical or expanding handoffs are not installed", async () => {

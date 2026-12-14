@@ -221,12 +221,48 @@ export function memoryTool(getView: (ctx: any) => MemoryView | undefined) {
 	};
 }
 
+// A hand-written checkpoint acknowledges its own control call. Consuming JUST that
+// completed pair lets Pi continue from the new summary, not a second copy of it.
+// Never count the handoff payload itself as reclaimed history. Fail closed on
+// mixed calls, a changed projection, extra visible entries or a stale event.
+export function handoffHistory(view: MemoryView, event: any, memory: string): MemoryView | undefined {
+	const { projection } = view;
+	const last = projection.findLastIndex(e => e.messages.length > 0);
+	const result = projection[last];
+	const resultMessage = result?.messages[0];
+	if (result?.messages.length !== 1 || resultMessage?.role !== "toolResult" ||
+		resultMessage.toolName !== MEMORY_TOOL || resultMessage.isError ||
+		resultMessage.toolCallId !== event.toolResults[0].toolCallId ||
+		(event.toolResultEntryIds && (event.toolResultEntryIds.length !== 1 || event.toolResultEntryIds[0] !== result.sourceEntry.id))) return;
+
+	const caller = projection.slice(0, last).findLastIndex(e => e.messages.length > 0);
+	const entry = projection[caller];
+	const msg = entry?.messages[0];
+	if (entry?.messages.length !== 1 || msg?.role !== "assistant" || msg.stopReason !== "toolUse" ||
+		(event.messageEntryId && entry.sourceEntry.id !== event.messageEntryId)) return;
+	const calls = msg.content.filter(p => p.type === "toolCall");
+	const call = calls[0];
+	if (calls.length !== 1 || call.type !== "toolCall" || call.name !== MEMORY_TOOL || call.id !== resultMessage.toolCallId) return;
+	const args = call.arguments as { action?: string; memory?: string };
+	if (args?.action !== "checkpoint" || typeof args.memory !== "string" || args.memory.trim() !== memory) return;
+	// The initiating assistant already consumed every earlier tool result.
+	// Keep a zero-content boundary for pendingToolStart, not the payload.
+	const prior = projection.slice(0, caller);
+	if (!prior.some(e => e.messages.some(m => m.role !== "system" && m.role !== "compactionSummary"))) return;
+	return { ...view, projection: [...prior, {
+		sourceEntry: entry.sourceEntry,
+		messages: [{ role: "assistant", content: [], timestamp: msg.timestamp, stopReason: "toolUse" }],
+	}] };
+}
+
 // A proposal travels with its actual successful tool result, never a global pending flag.
 export function boundaryRequest(event: any): MemoryRequest | undefined {
 	if (event.toolResults?.length !== 1 || !Array.isArray(event.message?.content)) return;
 	const result = event.toolResults[0];
 	if (result?.toolName !== MEMORY_TOOL || result.isError) return;
-	const call = event.message?.content?.find((p: any) => p.type === "toolCall" && p.name === MEMORY_TOOL && p.id === result.toolCallId);
+	const calls = event.message.content.filter((p: any) => p.type === "toolCall");
+	if (calls.length !== 1 || calls[0].name !== MEMORY_TOOL || calls[0].id !== result.toolCallId) return;
+	const call = calls[0];
 	const request = result.details?.request;
 	if (call && request?.action === call.arguments?.action) return request;
 }

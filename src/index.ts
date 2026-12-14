@@ -7,7 +7,7 @@
  */
 
 import { canInstall, suffixBudget } from "./commit-policy.ts";
-import { boundaryRequest, foldDrafts, hasMemoryActions, memoryTool, meter, withMeter, type MemoryView } from "./working-memory.ts";
+import { boundaryRequest, foldDrafts, handoffHistory, hasMemoryActions, memoryTool, meter, withMeter, type MemoryView } from "./working-memory.ts";
 import type { ExtensionConfig } from "./config.ts";
 import { watch as watchFs, type FSWatcher } from "node:fs";
 import {
@@ -1194,7 +1194,9 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 				return;
 			}
 			const checkpoint = request?.action === "checkpoint" ? request : undefined;
-			const plan = planFor(ctx, view, config, phase, checkpoint ? 0 : config.keepRecentTokens);
+			const history = checkpoint?.memory ? handoffHistory(view, event, checkpoint.memory) : view;
+			if (!history) return;
+			const plan = planFor(ctx, history, config, phase, checkpoint ? 0 : config.keepRecentTokens);
 			if (!plan) return;
 			const leaf = branch.at(-1)?.id;
 			const lock = Symbol("boundary");
@@ -1218,7 +1220,7 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 				if (!result || epoch !== sessionEpoch || ctx.signal?.aborted || !ctx.model ||
 					formatModelKey(ctx.model) !== formatModelKey(model) || getBranchEntries(ctx).at(-1)?.id !== leaf ||
 					!getEffectiveConfig(ctx.model).enabled || (!request && !getAutoCompactState().enabled)) return;
-				if (!canInstall(projection, branch, result, ctx.model.contextWindow, config.hardWindowPercent)) {
+				if (!canInstall(history.projection, branch, result, ctx.model.contextWindow, config.hardWindowPercent)) {
 					notify(ctx, "ORION rejected a checkpoint with insufficient space or no estimated gain.", "warning");
 					return;
 				}

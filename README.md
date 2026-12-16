@@ -2,7 +2,11 @@
 
 [![License: MIT](https://img.shields.io/github/license/ErEbusE/pi-codex-compact?label=license&color=blue)](./LICENSE)
 
-一个 **provider-agnostic** 的 Pi 自动上下文压缩扩展（Pi Extension Package），借鉴 OpenAI Codex CLI 的本地压缩调度策略，但**完全不依赖 OpenAI 的 hosted compaction service**。
+**ORION 希望长任务换窗后，模型仍然记得答应了用户什么，也仍然能够发现上一轮把问题想错了。** 保持注意力、回查证据和持续工作，都是为这个目的服务的。
+
+[使命与愿景](docs/DESIGN.md) · [技术架构与边界](docs/ARCHITECTURE.md) · [历史取舍](docs/DECISIONS.md) · [认知案例](docs/research/COGNITION.md) · [三种恢复策略对照](docs/research/RECOVERY.md)
+
+这是一个跨供应商的 Pi 上下文管理扩展，借鉴 OpenAI Codex CLI 的本地压缩调度策略，不依赖 OpenAI 的托管压缩服务。
 
 ORION 使用 Pi 原生会话条目持久化状态。模型能主动释放已消费的内容、查阅同一分支的证据，也可以在回合边界写入交接。禁用扩展后仍能用 `pi --resume` 恢复会话，但模型没有 ORION 查询工具。
 

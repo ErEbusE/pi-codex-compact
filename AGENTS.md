@@ -6,7 +6,9 @@ Project codename: **ORION**
 
 ## Where to look
 
-- `docs/DESIGN.md` — technical design (in Chinese): cache-friendly same-prefix summarization, async/boundary compaction, triggers, hybrid retention.
+- `docs/DESIGN.md` — ORION mission, design principles, and how to challenge them (in Chinese).
+- `docs/ARCHITECTURE.md` — current mechanisms, invariants, lifecycle, and regression boundaries.
+- `docs/DECISIONS.md` — historical trade-offs, not current instructions. Consult when revisiting a choice.
 - `docs/HANDOFF.md` — living collaboration protocol, capability-tiered worker routing, quota rules, and reusable workflows.
 - `src/types.ts` — the fixed contract shared by all modules; do not change unilaterally.
 - `package.json` — extension entry `pi.extensions: ["./src/index.ts"]`; tests run as `node --test test/*.test.ts` (Node >= 22, no transpile step).

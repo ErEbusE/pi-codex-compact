@@ -2,8 +2,8 @@
 
 > - **Project**: `pi-codex-compact`（codename: **ORION**）
 > - **Status**: Active（活协作协议与派发手册）
-> - **Synced-Baseline**: `14c7610`（2026-12-03）
-> - **SSOT-Pointers**: Worker 调度 CLI 参数以 `scripts/dispatch-worker.mjs` 为准；架构与编码不变量以 `docs/DESIGN.md` 为准；历史评审见 `docs/reviews/README.md`
+> - **Synced-Baseline**: `cc1bbfe`（2026-12-15）
+> - **SSOT-Pointers**: Worker 调度 CLI 参数以 `scripts/dispatch-worker.mjs` 为准；设计目的见 `docs/DESIGN.md`，架构与编码不变量以 `docs/ARCHITECTURE.md` 为准；历史评审见 `docs/reviews/README.md`
 > - **Owner**: Main Session（Architect / Integrator）
 
 ---
@@ -39,8 +39,8 @@
 
 ### 工作流 A：常规功能迭代 / 契约演进
 1. **契约先行**：若需修改 `src/types.ts`，由主会话先更新类型与设计边界，确认无歧义后再派发。
-2. **明确范围派发**：为每个 Worker 写入独立任务书（建议放于 `.worker-logs/<task>.md`），明确列出允许修改的文件清单、关联不变量（引用 `docs/DESIGN.md`）与验收命令。
-3. **主会话集成验收**：汇总改动，运行 `npm test`（涉及宿主交互、生命周期或入口改动时补跑 `npm run smoke`），按 `docs/DESIGN.md` 第 7 节检查是否需要同步文档。
+2. **明确范围派发**：为每个 Worker 写入独立任务书（建议放于 `.worker-logs/<task>.md`），明确列出允许修改的文件清单、关联不变量（引用 `docs/ARCHITECTURE.md`）与验收命令。
+3. **主会话集成验收**：汇总改动，运行 `npm test`（涉及宿主交互、生命周期或入口改动时补跑 `npm run check:memory`，另获真实调用授权后补跑 `npm run smoke`），按 `docs/ARCHITECTURE.md` 第 7 节检查是否需要同步文档。
 
 ### 工作流 B：定点缺陷修复
 1. 复现问题并锁定最小失败单测；
@@ -50,7 +50,7 @@
 ### 工作流 C：Pi 宿主上游对齐（如 Pi v1.6.1 → v1.7.x）
 1. 主会话比对新版本 Pi 的消息格式（`convertToLlm` / `bashExecution` / `system` 前缀）、溢出错误信息、边界钩子（`turn_end` / `agent_before_settle` / `session_before_compact`）变化；
 2. 派发对齐实现与 parity 单测；
-3. 运行 `npm test && npm run smoke`，并在 `docs/DESIGN.md` 中更新 `Target-Runtime` 与 Decision Log。
+3. 运行 `npm test && npm run check:memory`；另获真实调用授权后补跑 `npm run smoke`。在 `docs/ARCHITECTURE.md` 更新 `Target-Runtime`；仅在有必要保留取舍依据时更新 `docs/DECISIONS.md`。
 
 ### 工作流 D：多模型 Code Review 与归档
 1. 重大里程碑或核心协议大改后，选取 2–3 个不同模型（遵守第 2 节并发与配额限制）对同一基线 commit 执行独立只读审阅（`--tools read,grep,find,ls`）；
@@ -63,7 +63,7 @@
 
 1. **严格文件范围所有权**：仅修改任务书明确授权的文件；未经明确授权，禁止改动 `package.json`、`tsconfig.json`、`src/types.ts` 及其他模块文件。
 2. **Node `>=22` Type-Stripping 兼容**：禁止 `enum` / `namespace` / 构造函数参数属性；相对路径导入必须带 `.ts`；纯类型导入必须使用 `import type`。
-3. **纯函数优先与宿主隔离**：`src/` 中禁止对 `@earendil-works/*` 进行运行时导入；核心逻辑保持可通过纯 Node 单测验证。
+3. **纯函数优先与宿主隔离**：核心模块禁止运行时导入 `@earendil-works/*`；宿主装配层的既有例外见 `docs/ARCHITECTURE.md` 第 4 节。核心逻辑保持可通过纯 Node 单测验证。
 4. **自测闭环**：交付前必须自行运行任务指定的 `node --test` 命令（或 `npm test`）并确认 0 failures；不得把未验证的代码交给主会话。
 5. **简洁结构化汇报**：完成后仅汇报（a）创建/修改的文件清单、（b）新增或变更的导出符号、（c）实测命令与结果、（d）已知边界或遗留风险。
 
@@ -108,7 +108,7 @@ node scripts/dispatch-worker.mjs \
 
 - **当前状态**：空闲（无进行中的跨会话多阶段派发任务）
 - **最近完成基线**：`eb1e686`（Pi v1.6.1 对齐、多模型基线评审归档、`AGENTS.md` 建立）
-- **常备验收命令**：`npm test`（全量单测与集成测试）、`npm run smoke`（真实 Pi 进程端到端冒烟）
+- **常备验收命令**：`npm test`（全量单测与集成测试）、`npm run check:memory`（本地回环）、`npm run smoke`（真实模型端到端冒烟，另需授权）
 
 ---
 

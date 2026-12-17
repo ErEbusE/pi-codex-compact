@@ -1,12 +1,12 @@
 # ORION 现行架构与工程边界
 
-> **Synced-Baseline**: `cc1bbfe`（2026-12-15） · **Target-Runtime**: Pi v1.10.0 / Node `>=22`（原生 Type-Stripping，当前验证环境 Node 26）
+> **Synced-Baseline**: `659fdfa`（2026-12-17） · **Target-Runtime**: Pi v1.10.0 / Node `>=22`（原生 Type-Stripping，当前验证环境 Node 26）
 >
 > [使命与愿景](DESIGN.md)解释为什么做；本文记录当前实现必须满足的契约。[历史取舍](DECISIONS.md)不是对未来实现的要求。类型以 [src/types.ts](../src/types.ts) 为准；配置与使用见 [README](../README.md)。
 
 ## 1. 当前机制与核心不变量
 
-ORION 是不依赖供应商专有压缩服务的 Pi 扩展。先区分三件事：**折叠**改变当前投影，**检索**按权限返回证据副本，**检查点**决定下一窗口默认承接的内容。三者都不能替用户下决定。
+ORION 是 Pi 的工作记忆与证据管理扩展。**用途**说明模型想查什么，不能替代操作和观察。**折叠**改变当前投影，**检索**按权限返回证据副本，**检查点**决定下一窗口默认承接的内容。这些机制都不能替用户下决定。
 
 1. **缓存友好同前缀总结（Cache-Friendly Same-Prefix Summarization）**
    - 直接复用原会话的系统前缀、工具定义与对话前缀，仅在末尾追加结构化总结指令，并保留 `sessionId`，`cacheRetention` 留空（`undefined`）以沿用宿主与 Provider 的默认缓存策略，尽可能复用服务端缓存；是否命中仍取决于供应商。
@@ -39,6 +39,8 @@ ORION 是不依赖供应商专有压缩服务的 Pi 扩展。先区分三件事�
    - 已存在于投影中的前一份摘要不再重复拼入指令。程序生成用户锚点，模型回显的独立同名块不能替换当前锚点。短回复若紧跟问题，带上有限的提问摘录，不推断同意范围。
 6. **工作记忆与提交边界**
    - 默认 `automatic`，另有 `meter`、`collaborative`、`autonomous`，启用范围见 README。使用宿主投影，旧宿主缺少投影方法时才使用本地实现。资源行只改当前请求末尾，可能影响尾部缓存，不写入历史。资源行给出总量、占比、剩余窗口、工具量和可折叠净量。组成与候选展示使用相同的 UTF-8 文本估计口径。可回收净量是手动可处理的总量，单项自动资格和错误状态在候选中另标。自动批次回执只计最新助手回合后的已核验工具折叠，不把显式申请算入。净量与显式折叠共用资格检查和标记成本，不拼接历史正文。显式折叠后的确认只计算本分支实际存在且仍有效的折叠凭据，不把申请当作成功。
+   - `/orion` 只读显示投影中最近 8 个可展示结果的来源，不创建条目或模型请求。与 `inspect` 共享用途提取：只读未改写助手调用的 Codemode 头部 `// @purpose: ` 单行（可位于有界的 `// @options: ` 后），要求同组名称和调用 ID 匹配。引号包裹，拒绝超长、控制/格式字符、行分隔符和尖括号。非敏感性依赖作者，不尝试自动识别凭据。保留操作及错误标识；不改变工具参数、自动准入、折叠权或历史读取权。退出投影后不另建用途索引；旧消息中的副本仍可存在。
+   - `[pre-checkpoint]` 依据本分支结果相对最近检查点的顺序，不按投影中的摘要位置、模型自述或时间戳推断。仅给保留的活动记录标记；归档折叠沿用 `archived`。
    - `inspect` 报告上下文组成，默认列当前候选与预计净收益，`scope=folded` 列历史凭据。只为当页提取工具来源或未编辑的助手答复首段短预览，不读隐藏推理，不为标签调用模型。工具执行时报告标记为历史快照。`context_with_system` 仅刷新最新未消费调用组内仍与原文相符的报告，依据已提交投影重算分页和组成，避免自动折叠使候选到达模型前失效；对后置系统补丁不改序，整组仅挂一次资源行。
    - 自动折叠限已消费的成功纯文本工具结果，每批至多 16 条，按保守的字符数 / 4 口径单项至少 1,024 估算 tokens，合计至少节约 min(4096, 5% 窗口)。主动可选错误结果及完成的助手文字回复，不选择紧接短答复的回复、调用参数或图片。编辑后紧跟同分支 `orion-fold-v1` 凭据；释放查询副本则用 `orion-release-v1`，不可凭此读回副本。
    - 折叠后第一次请求前，若最近一次 usage 之后只有已核验的 ORION 编辑，按被替换的可见文本净差校正用量（原文 UTF-8 字节 / 4 减去标记成本，与候选净收益同口径；不改变自动准入、排序和批量门槛），不再只靠全窗口字符数折算；本地投影估算作为下界。跨检查点、第三方编辑或凭据缺失时回到本地估算，下次服务端回执到达后使用新基准。
@@ -59,13 +61,13 @@ ORION 是不依赖供应商专有压缩服务的 Pi 扩展。先区分三件事�
 | `src/config.ts` | 默认配置、全局/项目配置读取与校验、环境变量覆盖、`modelOverrides` 深合并与每模型解析（`DEFAULT_CODEX_COMPACT_CONFIG`、`validateConfig`、`loadCodexCompactConfig`、`resolveModelCompactConfig`） | `node:fs`、`node:os`、`node:path`、`./types.ts` |
 | `src/token-window.ts` | 窗口状态机（`WindowState`）、基线记录、窗口推进、Token 估算与触发决策（`WINDOW_STATE_CUSTOM_TYPE`、`restoreWindowStateFromEntries`、`estimateActiveContextTokens`、`recordServerUsageBaseline`、`advanceWindowState`、`computeContextWindowStatus`、`evaluateCompactionTrigger`） | `node:buffer`、`history`、`types` |
 | `src/working-memory.ts` | 请求资源提示、模型工具、折叠资格、交接控制组校验 | `history`、`token-window`、`observation-label` 及 `config`、`types` 的类型 |
-| `src/observation-label.ts` | 从当前投影提取工具来源与未折叠助手答复的可见文本预览 | 类型 |
+| `src/observation-label.ts` | 从当前投影提取工具来源、可选的公开用途与未折叠助手答复的可见文本预览 | 类型 |
 | `src/commit-policy.ts` | 待消费工具组保护、后缀与提交预算 | `token-window` 与类型 |
 | `src/history-retention.ts` | 简易会话投影（含 `context_edit` / compaction `systemMessage` / `custom_message` / `branch_summary`）、合法切点查找、混合保留规划（含巨型 `thinking` 分流与最后纯文本回复有界兜底）、用户原话锚点提取、文件操作累积追踪（canonical 绝对路径去重 + 摘要相对路径格式化 + opt-in `fileTools`）、最终摘要格式化与块幂等净化（`buildSimpleProjection`、`isValidCutPointMessage`、`extractFileOpsFromToolInvocation`、`extractFileOperations`、`formatTrackedPathForDisplay`、`extractRetainedUserGoals`、`extractRetainedLastAssistantResponse`、`buildHybridRetentionPlan`、`stripStandaloneBlockTag`、`formatCompactionSummary`） | `node:path`、`node:url`、`./token-window.ts`、`./types.ts` |
 | `src/summarizer.ts` | 缓存友好同前缀请求构造、Pi 兼容消息转换、事前大工具输出裁剪、分层上下文溢出与回退资格分类（HTTP 状态码关联 + 上游分类器委托 + 本地收紧回退）、成组去头重试、增量更新 Prompt、截断/空响应/toolUse 校验、序列化文本兜底（`convertAgentMessagesToLlm`、`preTrimLargeToolResults`、`dropOldestMessageGroup`、`serializeMessagesForFallback`、`extractCorrelatedHttpStatus`、`classifyContextOverflow`、`classifyFallbackEligibility`、`isContextOverflowErrorMessage`、`summarizeForCompaction`） | 仅 `./types.ts` |
 | `src/history.ts` | 当前分支的折叠凭据、历史检索、文件索引与 Codemode 只读工具 | `node:path`、类型 |
 | `src/ui-status.ts` | TUI 状态栏格式化（插件开+自动开 `7.6%/1.0M (auto 0)`、插件开+自动关 `7.6%/1.0M (0)`、插件关返回 `undefined` 交还原生，以及阈值着色 `resolveStatusBarColor`）、`pi-custom-footer` 事件常量、详细报告格式化、`/codex-compact` 参数解析与补全（无参切换插件开关 + `auto [on|off]` / `status` / `reset-window` / `help`） | 仅 `./types.ts` |
-| `src/index.ts` | Pi Extension 入口与适配器层：导出工厂 `createCodexCompactExtension(deps?)` 与默认实例，绑定 Pi 事件与可选工作记忆工具（含运行时嵌套调用文件追踪 `tool_execution_start` / `tool_result` / `tool_execution_end`）、`/codex-compact` 命令（含 Tab 补全）、Pi 原生 `Auto-compact` 设置联动（`pi.getSettings()` + 事件驱动 `fs.watch` 绕行监听 `settings.json`）与可选 `pi-custom-footer` 零依赖事件桥接（插件关闭时自动 `unregister` 交还原生显示），通过 `onResponse` 关联 HTTP 状态并运行时懒加载根入口 `@earendil-works/pi-ai` 分类器，桥接 `ctx.modelRegistry.streamSimple` 与会话条目持久化 | `node:fs`、`node:os`、`node:path` 及内部 `./*.ts`（零静态 `@earendil-works/*` 导入；仅运行时 `import("@earendil-works/pi-ai")` 懒加载兜底） |
+| `src/index.ts` | Pi Extension 入口与适配器层：导出工厂 `createCodexCompactExtension(deps?)` 与默认实例，绑定 Pi 事件与可选工作记忆工具（含运行时嵌套调用文件追踪 `tool_execution_start` / `tool_result` / `tool_execution_end`）、`/orion` 活动视图、`/codex-compact` 管理命令（含 Tab 补全）、Pi 原生 `Auto-compact` 设置联动（`pi.getSettings()` + 事件驱动 `fs.watch` 绕行监听 `settings.json`）与可选 `pi-custom-footer` 零依赖事件桥接（插件关闭时自动 `unregister` 交还原生显示），通过 `onResponse` 关联 HTTP 状态并运行时懒加载根入口 `@earendil-works/pi-ai` 分类器，桥接 `ctx.modelRegistry.streamSimple` 与会话条目持久化 | `node:fs`、`node:os`、`node:path` 及内部 `./*.ts`（零静态 `@earendil-works/*` 导入；仅运行时 `import("@earendil-works/pi-ai")` 懒加载兜底） |
 
 **依赖方向约束**：`types.ts` 位于最底层；`config` / `token-window` / `summarizer` / `ui-status` 互不循环依赖；`history-retention` 单向复用 `token-window` 的估算函数；`index.ts` 作为唯一装配层汇总所有核心模块。
 
@@ -86,6 +88,7 @@ ORION 是不依赖供应商专有压缩服务的 Pi 扩展。先区分三件事�
    - 更新 `windowState.lastModel`；
    - 若触发 `model_downshift`：记录 `pendingDownshiftModel = previousModel`；若 `ctx.isIdle()` 为真且 `ctx.compact` 可用，立即标记 `downshiftCompactionPending = true` 并调用 `ctx.compact()`（失败回调会复位标记，避免误影响后续手动压缩）；否则延迟到后续钩子执行。
 4. **`before_agent_start`**
+   - 记忆工具可用且选中 Codemode 时，在宿主 `toolGuidelines.codemode` 中补充一条用途提示。保留其他指南，不改工具 schema、不覆盖自定义系统提示或原生渲染器。
    - 若存在 `pendingDownshiftModel` 且插件启用，重新评估 `pre_turn` 触发条件：仍需降窗压缩则提示用户即将用旧模型压缩，不再超限则自动清除 `pendingDownshiftModel`；刷新状态栏。
 5. **`session_before_compact`**（接管手动 `/compact`、Pi 自动阈值与 `overflow` 恢复）
    - 按需选择旧模型（降窗场景下同时以 `currentModel` 作为 `retentionModel`），受 `activeCompactionToken` 保护执行 `buildHybridRetentionPlan()` + `summarizeForCompaction()` + `formatCompactionSummary()`；
@@ -97,7 +100,7 @@ ORION 是不依赖供应商专有压缩服务的 Pi 扩展。先区分三件事�
    - 优先读取 `event.context.contextEntries`。如上游已有非元数据草稿，推迟到持久 ID 可用后再评估，避免丢失新增内容或恢复已删除内容。
    - 成功回合先锁定基线、读取显式请求，再决定是否要折叠或提交。协作模式优先尝试低成本折叠；自主模式只响应显式操作、硬顶或降窗。模型可提交完整交接文本（`model_checkpoint`）或指定摘要重点。
    - 同步摘要在提交前复核会话代次、模型、取消状态和容量。通过时联合提议 `compaction` 和窗口草稿，最终以宿主提交为准。
-8. **`context_with_system`**：非默认模式在本次请求中刷新刚生成的 `inspect` 页，给末尾用户消息或工具结果附加一条资源行；不触碰系统补丁，不创建额外回合。
+8. **`context_with_system`**：非默认模式在本次请求中刷新刚生成的 `inspect` 页，给末尾用户消息或工具结果附加一条资源行；不触碰系统补丁，不创建额外回合。请求含交接且保留了助手或工具记录时，资源行附带一条时间说明：以分支切点区分旧记录，按 Pi 投影统计旧助手消息和工具结果，标明最后助手消息类型。包括以保留工具结果续跑的情形；出现新助手输出或工具结果后停止，空错误或空取消不消费提示。与资源行一样不落盘，不拆开调用组，不代表已完成或允许重试。
 9. **`session_shutdown`**
    - 递增 `sessionEpoch`，注销 `pi-custom-footer` 注册项并清理监听状态。
 
@@ -139,6 +142,7 @@ ORION 是不依赖供应商专有压缩服务的 Pi 扩展。先区分三件事�
 
 | 风险 | 应保持的行为 | 回归入口 |
 | --- | --- | --- |
+| 用途冒充结论、串到另一个调用或把旧消息误作新操作 | 只认有界公开头和当前投影的匹配调用，保留操作、错误和检查点位置；没有用途也能执行 | [working-memory：purpose / recent activity](../test/working-memory.test.ts) · [本地回环](../scripts/check-memory.mjs) |
 | 换分支、改写或释放查询副本后，旧 ID 仍能读到被撤销的原文 | 不跨分支、不绕过后续编辑、不生成第二个召回入口；这不是从磁盘抹除数据 | [working-memory：lookup / redaction / branch](../test/working-memory.test.ts) |
 | 刚拿到工具返回、另一个扩展同时改投影，或手写交接自身被重放 | 未消费的组先保留；有冲突推迟；成功的交接只消费自己的控制组 | [commit-policy](../src/commit-policy.ts) · [working-memory：parallel / stale / pending](../test/working-memory.test.ts) |
 | 超窗、生成截断、用户中止、切换到小窗口 | 区分输入过大与输出不完整；不安装残片，不在中止后追加请求，保留预算按目标窗口 | [summarizer](../test/summarizer.test.ts) · [extension-integration](../test/extension-integration.test.ts) |

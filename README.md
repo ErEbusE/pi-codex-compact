@@ -1,14 +1,18 @@
-# pi-codex-compact
+# ORION · Pi 的工作记忆与证据管理
 
 [![License: MIT](https://img.shields.io/github/license/ErEbusE/pi-codex-compact?label=license&color=blue)](./LICENSE)
 
-**ORION 希望长任务换窗后，模型仍然记得答应了用户什么，也仍然能够发现上一轮把问题想错了。** 保持注意力、回查证据和持续工作，都是为这个目的服务的。
+**工作的连续性不依赖于思路的连续性。** ORION 帮助人和模型看清正在做什么、哪些事已发生、还有什么承诺没有兑现。模型可以沿用已有成果，也可以回到原始证据，发现上一轮把问题想错了。
 
-[使命与愿景](docs/DESIGN.md) · [技术架构与边界](docs/ARCHITECTURE.md) · [历史取舍](docs/DECISIONS.md) · [认知案例](docs/research/COGNITION.md) · [三种恢复策略对照](docs/research/RECOVERY.md)
+[使命与愿景](docs/DESIGN.md) · [技术架构与边界](docs/ARCHITECTURE.md) · [历史取舍](docs/DECISIONS.md) · [待检验的假设](docs/research/HYPOTHESES.md)
 
-这是一个跨供应商的 Pi 上下文管理扩展，借鉴 OpenAI Codex CLI 的本地压缩调度策略，不依赖 OpenAI 的托管压缩服务。
+- **看现在**：交互模式输入 `/orion`，只读查看最近的工具活动。可选的 Purpose 表达调用目的，与实际操作和错误分开显示。
+- **查过去**：开启协作模式后，模型可折叠用过的材料、按需回查同一分支的原文及路径，在阶段边界写下交接。
+- **换窗口**：容量不足时有同步保护；默认模式只自动管理容量与交接，不启用模型记忆工具。压缩是其中一种手段，不是衡量工作好坏的指标。
 
-ORION 使用 Pi 原生会话条目持久化状态。模型能主动释放已消费的内容、查阅同一分支的证据，也可以在回合边界写入交接。禁用扩展后仍能用 `pi --resume` 恢复会话，但模型没有 ORION 查询工具。
+这是一个跨供应商的 Pi 扩展，沿用包名 `pi-codex-compact`、原配置和管理命令。借鉴 Codex CLI 的本地调度策略，不依赖托管压缩服务。状态保存在 Pi 原生会话中，禁用后仍可用 `pi --resume` 恢复，但没有 ORION 查询工具。
+
+研究：[问题认识](docs/research/COGNITION.md) · [三种恢复策略](docs/research/RECOVERY.md) · [Advisor、COMPASS 与认知多样性](docs/research/DIVERSITY.md)。讨论中的多模型协作与常驻笔记不是已启用功能。
 
 ## 核心特性
 
@@ -44,7 +48,30 @@ pi install .
 
 需要 Node.js 22+；推荐 Node.js 26+，可直接利用原生 TypeScript type-stripping 运行 `.ts` 源码。
 
-## ORION 工作记忆（可选）
+## 查看最近的工作：`/orion`
+
+输入 `/orion`，按从旧到新查看当前投影里最近 8 条可展示的工具结果，包括很小的结果。命令只在本地通知，不调用模型、不写笔记、不切换设置。不是完整审计日志，也不显示尚未返回的调用。示例：
+
+```text
+[pre-checkpoint] purpose "核对评审的触发条件" | codemode: read session/advisor-review.ts:185
+[error] purpose "复现边界错误" | codemode: !bash npm test
+read src/index.ts:50
+```
+
+`[pre-checkpoint]` 指最近检查点前发生、仍在当前窗口可见的记录，不是刚刚重新操作了一遍。`[error]` 指外层工具报告失败；嵌套操作前的 `!` 表示该操作未报告正常完成。路径和嵌套列表是缩略提示，`partial` 表示嵌套记录不完整。要判断是否达到目的，仍需看实际证据。
+
+**Purpose 是调用前公开的一句话，不是执行结果。** 在 `collaborative` 或 `autonomous` 模式下，启用记忆工具与 Codemode 时，ORION 给不直观的批次加一条简短的工具使用提示。模型可在脚本开头写：
+
+```js
+// @purpose: 核对用户要求的边界是否有回归测试
+return await tools.grep({ path: "test", pattern: "pre-checkpoint" })
+```
+
+如有 `// @options:`，它仍须排第一，Purpose 紧跟其后。原生 Codemode 预览显示脚本开头；结果返回后，`/orion` 和可用的 `inspect` 复用该标记。缺失、非指定位置、超长（超过 96 个 Unicode 码点）或不安全的标签退回普通来源展示，不重试、不拦截、不替换任何工具。简单的 `read`、`ls` 等不需要写用途。
+
+用途是公开文本，会随原工具参数留在 Pi 会话中，也可能出现在模型请求、历史快照和导出里。**不要写秘密或内部推理。** 只从当前投影里匹配的未改写调用提取，不把用途另存为长期记忆，不为此开放工具参数搜索。
+
+## 模型工作记忆（可选）
 
 先临时试用，无需改动全局设置：
 
@@ -66,6 +93,14 @@ PI_CODEX_COMPACT_MEMORY_MODE=collaborative pi -e ./src/index.ts
 ```text
 [ORION ctx ~84200/128000 (66%) | free ~43800 | tools ~46000 | total reclaimable ~18000]
 ```
+
+换窗后，Pi 把交接放在保留的旧消息之前。若有旧助手或工具记录，首次适合附加资源行的请求还会显示时间边界，例如：
+
+```text
+[ORION replay after summary: pre-checkpoint assistant messages=20, tool results=19; last assistant: reply (stop)]
+```
+
+按当前分支的 Pi 投影计数，不是实际模型调用次数，也不说明交付正确。若在执行途中换窗，最后一条助手消息可能标为 `tool call`，后面的工具结果仍需处理。新助手输出或工具结果出现后不再附加；没有输出的失败重试仍可看到。
 
 `free` 是到模型窗口上限的估算余量，不是距自动压缩阈值的距离。`reclaimable` 是当前所有符合主动折叠条件的条目扣除替换标记后的估算净 token 数，可能需要多批折叠；不计管理操作与缓存重建成本，也不代表这些内容不再有用。窗口充裕、收益很小时不必调用记忆工具。折叠后优先用最近的服务端计量减去已核验的可见文本差（UTF-8 字节数 / 4 粗估），新回执到达后重新校准。混合语言、不同分词器和新增工具结果都可能带来误差，不能把该数字当作实测或账单。
 
@@ -224,11 +259,13 @@ ORION 沿用原有的结构化交接和增量合并提示；不另设可见正�
 ## Slash 命令
 
 ```text
+/orion
 /codex-compact [auto [on|off] | status | reset-window | help]
 ```
 
 | 命令 | 作用 |
 | --- | --- |
+| `/orion` | 只读查看当前窗口的最近工具活动（不切换开关） |
 | `/codex-compact` | 切换**插件总开关**（关闭后完全退回 Pi 原生压缩与原生状态栏显示） |
 | `/codex-compact auto [on\|off]` | 切换或显式设定**当前会话自动压缩开关**（默认跟随 Pi `/settings`，不改全局文件） |
 | `/codex-compact status` | 显示插件开关、自动压缩状态、当前窗口、生效配置、配置来源与 warning |

@@ -2,13 +2,14 @@
 
 Project codename: **ORION**
 
-"ORION" is the codename of this repository, `pi-codex-compact`.
+ORION is a working memory and evidence management extension for Pi. `pi-codex-compact` remains the package and repository name.
 
 ## Where to look
 
 - `docs/DESIGN.md` — ORION mission, design principles, and how to challenge them (in Chinese).
 - `docs/ARCHITECTURE.md` — current mechanisms, invariants, lifecycle, and regression boundaries.
 - `docs/DECISIONS.md` — historical trade-offs, not current instructions. Consult when revisiting a choice.
+- `docs/research/HYPOTHESES.md` — open questions and counterexamples, not a task list or permission to run experiments.
 - `docs/HANDOFF.md` — living collaboration protocol, capability-tiered worker routing, quota rules, and reusable workflows.
 - `src/types.ts` — the fixed contract shared by all modules; do not change unilaterally.
 - `package.json` — extension entry `pi.extensions: ["./src/index.ts"]`; tests run as `node --test test/*.test.ts` (Node >= 22, no transpile step).

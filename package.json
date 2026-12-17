@@ -1,7 +1,7 @@
 {
   "name": "pi-codex-compact",
   "version": "0.1.0",
-  "description": "ORION working memory for Pi: reversible folds, branch-local evidence retrieval, cache-friendly summaries and guarded handoffs.",
+  "description": "ORION for Pi: working memory and evidence for long-running tasks, with visible tool purposes, reversible folds and guarded handoffs.",
   "license": "MIT",
   "repository": {
     "type": "git",

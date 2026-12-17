@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { buildSimpleProjection } from "../src/history-retention.ts";
-import { createCodexCompactExtension } from "../src/index.ts";
+import { createOrionExtension } from "../src/index.ts";
 import { WINDOW_STATE_CUSTOM_TYPE } from "../src/token-window.ts";
 import type {
 	AgentLikeMessage,
@@ -95,7 +95,7 @@ function createMockPiHarness(options: {
 	projectTrusted?: boolean;
 	onStreamSimple?: (call: RecordedStreamCall) => Promise<AssistantLikeMessage>;
 } = {}) {
-	const tempDir = mkdtempSync(join(tmpdir(), "pi-codex-compact-int-"));
+	const tempDir = mkdtempSync(join(tmpdir(), "pi-orion-int-"));
 	const handlers = new Map<string, Array<(event: any, ctx: any) => any>>();
 	const commands = new Map<
 		string,
@@ -358,7 +358,7 @@ function createMockPiHarness(options: {
 		},
 	};
 
-	const extension = createCodexCompactExtension({
+	const extension = createOrionExtension({
 		configOverride: options.configOverride,
 		agentDir: tempDir,
 		now: () => fakeNow++,
@@ -519,7 +519,7 @@ function createMockPiHarness(options: {
 	};
 }
 
-describe("pi-codex-compact extension integration", () => {
+describe("ORION extension integration", () => {
 	it("1. session_before_compact produces cache-friendly hybrid compaction with user goals and tracked files", async () => {
 		const h = createMockPiHarness({
 			configOverride: {
@@ -812,7 +812,7 @@ describe("pi-codex-compact extension integration", () => {
 		}
 	});
 
-	it("7. /codex-compact slash command separates extension toggle, session auto-compact switch, status, reset-window, help, and completions", async () => {
+	it("7. /orion slash command separates extension state, session auto-compact switch, status, reset-window, help, and completions", async () => {
 		const h = createMockPiHarness({
 			model: { provider: "openai", id: "gpt-5", contextWindow: 100_000 },
 			configOverride: {
@@ -830,12 +830,13 @@ describe("pi-codex-compact extension integration", () => {
 			assert.equal(h.streamCalls.length, 0);
 
 			// Argument completions are registered
-			const cmdDef = h.commands.get("codex-compact");
+			assert.deepEqual([...h.commands.keys()], ["orion"]);
+			const cmdDef = h.commands.get("orion");
 			assert.ok(typeof cmdDef?.getArgumentCompletions === "function");
 			const rootCompletions = cmdDef!.getArgumentCompletions!("") as Array<{ value: string }>;
 			assert.deepEqual(
 				rootCompletions.map((i) => i.value),
-				["auto", "status", "reset-window", "help"],
+				["on", "off", "auto", "status", "reset-window", "help"],
 			);
 			const autoCompletions = cmdDef!.getArgumentCompletions!("auto ") as Array<{ value: string }>;
 			assert.deepEqual(
@@ -856,7 +857,7 @@ describe("pi-codex-compact extension integration", () => {
 			await h.emitTurnEnd({ message: msg });
 
 			// status includes extension/auto-compact state and config sources
-			await h.runCommand("codex-compact", "status");
+			await h.runCommand("orion", "status");
 			const statusMsg = h.notifications[h.notifications.length - 1].message;
 			assert.match(statusMsg, /ORION status/);
 			assert.match(statusMsg, /Extension: enabled/);
@@ -865,21 +866,25 @@ describe("pi-codex-compact extension integration", () => {
 			assert.match(statusMsg, /Config sources:/);
 
 			// auto off: extension stays enabled (handles manual /compact), status omits `auto`, native threshold is cancelled
-			await h.runCommand("codex-compact", "auto off");
+			await h.runCommand("orion", "auto off");
 			assert.equal(h.statusByKey.get(STATUS_KEY), "25.2%/100k (0)");
 			const cancelledThreshold = await h.emitSessionBeforeCompact({ reason: "threshold" });
 			assert.deepEqual(cancelledThreshold, { cancel: true });
 			const manualWhileAutoOff = await h.emitSessionBeforeCompact({ reason: "manual" });
-			assert.ok(manualWhileAutoOff?.compaction, "Manual /compact still handled by Codex Compact when auto is off");
+			assert.ok(manualWhileAutoOff?.compaction, "Manual /compact still handled by ORION when auto is off");
 
-			// auto (no arg) toggles back on; auto on explicitly enables
-			await h.runCommand("codex-compact", "auto");
-			assert.equal(h.statusByKey.get(STATUS_KEY), "25.2%/100k (auto 0)");
-			await h.runCommand("codex-compact", "auto on");
+			// auto (no arg) only queries the state; malformed args never toggle
+			await h.runCommand("orion", "auto");
+			assert.match(h.notifications.at(-1)!.message, /auto-compaction: off/);
+			await h.runCommand("orion", "auto on extra");
+			await h.runCommand("orion", "off extra");
+			assert.equal(h.statusByKey.get(STATUS_KEY), "25.2%/100k (0)");
+			await h.runCommand("orion", "auto on");
 			assert.equal(h.statusByKey.get(STATUS_KEY), "25.2%/100k (auto 0)");
 
-			// Bare /codex-compact toggles extension off -> hands display and compaction back to Pi built-in
-			await h.runCommand("codex-compact", "");
+			// /orion off is idempotent -> hands display and compaction back to Pi built-in
+			await h.runCommand("orion", "off");
+			await h.runCommand("orion", "off");
 			assert.equal(h.statusByKey.get(STATUS_KEY), undefined);
 			assert.match(h.notifications[h.notifications.length - 1].message, /disabled.*Pi built-in/i);
 			await h.runCommand("orion");
@@ -887,12 +892,13 @@ describe("pi-codex-compact extension integration", () => {
 			const bypassed = await h.emitSessionBeforeCompact({ reason: "manual" });
 			assert.equal(bypassed, undefined);
 
-			// Bare /codex-compact toggles extension back on
-			await h.runCommand("codex-compact", "");
+			// /orion on is idempotent
+			await h.runCommand("orion", "on");
+			await h.runCommand("orion", "on");
 			assert.equal(h.statusByKey.get(STATUS_KEY), "25.2%/100k (auto 0)");
 
 			// reset-window clears baseline and persists window custom entry
-			await h.runCommand("codex-compact", "reset-window");
+			await h.runCommand("orion", "reset-window");
 			const windowCustomEntries = h.branchEntries.filter(
 				(e) => e.type === "custom" && e.customType === WINDOW_STATE_CUSTOM_TYPE,
 			);
@@ -901,10 +907,10 @@ describe("pi-codex-compact extension integration", () => {
 			assert.equal(latestWindow.prefillBaselineTokens, null);
 
 			// help (and removed subcommands)
-			await h.runCommand("codex-compact", "help");
-			assert.match(h.notifications[h.notifications.length - 1].message, /Usage: \/codex-compact/);
-			await h.runCommand("codex-compact", "now");
-			assert.match(h.notifications[h.notifications.length - 1].message, /Usage: \/codex-compact/);
+			await h.runCommand("orion", "help");
+			assert.match(h.notifications[h.notifications.length - 1].message, /Usage: \/orion/);
+			await h.runCommand("orion", "now");
+			assert.match(h.notifications[h.notifications.length - 1].message, /Usage: \/orion/);
 
 			// session_tree and session_shutdown execute cleanly
 			await h.emitSessionTree(h.branchEntries.slice(0, 2));
@@ -1057,7 +1063,7 @@ describe("pi-codex-compact extension integration", () => {
 	});
 
 	it("12. integrates with pi-custom-footer (loaded before or after) with replaces: context and threshold color sync", async () => {
-		// Scenario A: pi-custom-footer already active when pi-codex-compact loads
+		// Scenario A: pi-custom-footer already active when ORION loads
 		const busA = createMockEventBus();
 		busA.on(CUSTOM_FOOTER_EVENTS.discover, () => {
 			busA.emit(CUSTOM_FOOTER_EVENTS.ready, { version: 1 });
@@ -1107,7 +1113,7 @@ describe("pi-codex-compact extension integration", () => {
 			});
 
 			// Turn off auto-compact at 62% -> falls back to native dim color and shows (0) while staying registered
-			await hA.runCommand("codex-compact", "auto off");
+			await hA.runCommand("orion", "auto off");
 			assert.equal(hA.statusByKey.get(STATUS_KEY), "62.0%/1.0M (0)");
 			const updatesAfterAutoOff = busA.emitted.filter((e) => e.event === CUSTOM_FOOTER_EVENTS.update);
 			assert.equal(updatesAfterAutoOff.length, 2);
@@ -1117,14 +1123,14 @@ describe("pi-codex-compact extension integration", () => {
 			});
 
 			// Toggle extension off -> unregisters from pi-custom-footer (restores native context) and clears status
-			await hA.runCommand("codex-compact", "");
+			await hA.runCommand("orion", "off");
 			assert.equal(hA.statusByKey.get(STATUS_KEY), undefined);
 			const unregistersAfterDisable = busA.emitted.filter((e) => e.event === CUSTOM_FOOTER_EVENTS.unregister);
 			assert.equal(unregistersAfterDisable.length, 1);
 			assert.deepEqual(unregistersAfterDisable[0].payload, { id: CUSTOM_FOOTER_ITEM_ID });
 
 			// Toggle extension back on -> re-registers with pi-custom-footer
-			await hA.runCommand("codex-compact", "");
+			await hA.runCommand("orion", "on");
 			assert.equal(hA.statusByKey.get(STATUS_KEY), "62.0%/1.0M (0)");
 			const registersAfterReenable = busA.emitted.filter((e) => e.event === CUSTOM_FOOTER_EVENTS.register);
 			assert.equal(registersAfterReenable.length, 2);
@@ -1138,7 +1144,7 @@ describe("pi-codex-compact extension integration", () => {
 			hA.cleanup();
 		}
 
-		// Scenario B: pi-custom-footer loads AFTER pi-codex-compact and emits ready later
+		// Scenario B: pi-custom-footer loads AFTER ORION and emits ready later
 		const busB = createMockEventBus();
 		const hB = createMockPiHarness({
 			model: { provider: "openai", id: "gpt-5-1m", contextWindow: 1_000_000 },
@@ -1166,7 +1172,7 @@ describe("pi-codex-compact extension integration", () => {
 				usage: makeUsage(759_800, 200),
 				timestamp: 2,
 			});
-			await hB.runCommand("codex-compact", "status");
+			await hB.runCommand("orion", "status");
 			assert.equal(hB.statusByKey.get(STATUS_KEY), "76.0%/1.0M (auto 0 !)");
 
 			// pi-custom-footer arrives late and broadcasts ready -> registers with latest error color
@@ -1231,13 +1237,13 @@ describe("pi-codex-compact extension integration", () => {
 			assert.equal(lastColorAfterCompact?.color, "dim");
 
 			// Toggling auto off/on, disabling/re-enabling extension, or resuming still keeps ?/100k until a valid assistant responds
-			await h.runCommand("codex-compact", "auto off");
+			await h.runCommand("orion", "auto off");
 			assert.equal(h.statusByKey.get(STATUS_KEY), "?/100k (1)");
-			await h.runCommand("codex-compact", "auto on");
+			await h.runCommand("orion", "auto on");
 			assert.equal(h.statusByKey.get(STATUS_KEY), "?/100k (auto 1)");
-			await h.runCommand("codex-compact", "");
+			await h.runCommand("orion", "off");
 			assert.equal(h.statusByKey.get(STATUS_KEY), undefined);
-			await h.runCommand("codex-compact", "");
+			await h.runCommand("orion", "on");
 			assert.equal(h.statusByKey.get(STATUS_KEY), "?/100k (auto 1)");
 			await h.emitSessionStart();
 			assert.equal(h.statusByKey.get(STATUS_KEY), "?/100k (auto 1)");
@@ -1494,13 +1500,13 @@ describe("pi-codex-compact extension integration", () => {
 			assert.equal(settledWhileOff, undefined);
 			assert.equal(h.streamCalls.length, 0);
 
-			// Session override `/codex-compact auto on` enables auto-compact for this session without touching Pi settings
-			await h.runCommand("codex-compact", "auto on");
+			// Session override `/orion auto on` enables auto-compact for this session without touching Pi settings
+			await h.runCommand("orion", "auto on");
 			assert.equal(h.statusByKey.get(STATUS_KEY), "65.0%/100k (auto 0)");
 
 			// Simulate user toggling Pi /settings Auto-compact -> true (writes settings.json in agentDir)
 			// First switch back via session override to off, then change native to true to verify fs.watch clears override and updates status/color!
-			await h.runCommand("codex-compact", "auto off");
+			await h.runCommand("orion", "auto off");
 			assert.equal(h.statusByKey.get(STATUS_KEY), "65.0%/100k (0)");
 
 			h.setNativeAutoCompact(true, true);

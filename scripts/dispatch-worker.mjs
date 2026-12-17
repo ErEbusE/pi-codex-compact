@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Model-agnostic Pi sub-worker dispatcher for pi-codex-compact.
+ * Model-agnostic Pi sub-worker dispatcher for ORION.
  *
  * Usage:
  *   node scripts/dispatch-worker.mjs [--provider <provider>] [--model <id-or-pattern>] [--thinking <level>] --task-file <path> [--name <label>] [--timeout <sec>] [--tools <list>]

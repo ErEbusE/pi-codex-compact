@@ -87,7 +87,7 @@ try {
 			models: [{ id: fixture, name: fixture, input: ["text"], contextWindow: 32768, maxTokens: 4096 }] },
 	} }));
 	await writeFile(join(dir, "settings.json"), JSON.stringify({ defaultTools: ["+codemode"], retry: { enabled: false } }));
-	await writeFile(join(dir, "codex-compact.json"), JSON.stringify({ memoryMode: "collaborative", foldPercent: 1 }));
+	await writeFile(join(dir, "orion.json"), JSON.stringify({ memoryMode: "collaborative", foldPercent: 1 }));
 	const job = promisify(execFile)("pi", [
 		"--agent-dir", dir, "--session", session, "--offline", "--no-mcp", "--no-skills", "--no-context-files",
 		"--no-prompt-templates", "--no-themes", "--provider", "fixture", "--model", fixture,

@@ -10,7 +10,7 @@
 - **查过去**：开启协作模式后，模型可折叠用过的材料、按需回查同一分支的原文及路径，在阶段边界写下交接。
 - **换窗口**：容量不足时有同步保护；默认模式只自动管理容量与交接，不启用模型记忆工具。压缩是其中一种手段，不是衡量工作好坏的指标。
 
-这是一个跨供应商的 Pi 扩展，沿用包名 `pi-codex-compact`、原配置和管理命令。借鉴 Codex CLI 的本地调度策略，不依赖托管压缩服务。状态保存在 Pi 原生会话中，禁用后仍可用 `pi --resume` 恢复，但没有 ORION 查询工具。
+这是一个跨供应商的 Pi 扩展，包名为 `pi-orion`，统一使用 `/orion` 管理。借鉴 Codex CLI 的本地调度策略，不依赖托管压缩服务。状态保存在 Pi 原生会话中，禁用后仍可用 `pi --resume` 恢复，但没有 ORION 查询工具。
 
 研究：[问题认识](docs/research/COGNITION.md) · [三种恢复策略](docs/research/RECOVERY.md) · [Advisor、COMPASS 与认知多样性](docs/research/DIVERSITY.md)。讨论中的多模型协作与常驻笔记不是已启用功能。
 
@@ -76,10 +76,10 @@ return await tools.grep({ path: "test", pattern: "pre-checkpoint" })
 先临时试用，无需改动全局设置：
 
 ```bash
-PI_CODEX_COMPACT_MEMORY_MODE=collaborative pi -e ./src/index.ts
+PI_ORION_MEMORY_MODE=collaborative pi -e ./src/index.ts
 ```
 
-已经安装扩展时省略 `-e ./src/index.ts`。也可在下方配置文件里设置 `"memoryMode": "collaborative"`，重载后用 `/codex-compact status` 查看模式。
+已经安装扩展时省略 `-e ./src/index.ts`。也可在下方配置文件里设置 `"memoryMode": "collaborative"`，重载后用 `/orion status` 查看模式。
 
 | 模式 | 资源提示 | 模型工具 | 自动策略 |
 |---|---|---|---|
@@ -145,15 +145,17 @@ return page.text.split("\n").filter(line => line.includes("parser")).slice(0, 8)
 ORION 沿用原有的结构化交接和增量合并提示；不另设可见正文的固定字数或 token 目标。`summaryOutputReserveTokens` 是请求预算，不是决定哪些工作历史值得保留的标准。
 
 `stopReason: length` 表示生成未完整结束，不代表原会话已被截断。ORION 拒绝安装该残片。仅当主摘要因长度终止、没有可见正文且服务端报告了推理用量时，已有的序列化重试才会把 medium/high/xhigh 降为 low，为正文留出空间。其他情形沿用原推理档，不更改主任务。
-若空闲回合摘要最终仍截断，同一窗口暂停这一项提前摘要，避免每次回复后反复付费。折叠、显式请求及正常容量保护仍可运行。可先查看 `/codex-compact status`，在需要时用明确的简短交接或指定重点后再尝试，不必仅为该警报重开会话。
+若空闲回合摘要最终仍截断，同一窗口暂停这一项提前摘要，避免每次回复后反复付费。折叠、显式请求及正常容量保护仍可运行。可先查看 `/orion status`，在需要时用明确的简短交接或指定重点后再尝试，不必仅为该警报重开会话。
 
 ## 配置
+
+配置只读取 `orion.json` 与 `PI_ORION_*`，不自动合并旧文件或旧环境变量。替换版本前请先迁移设置，重载后用 `/orion status` 确认来源与模式。使用自定义页脚布局时，条目标识为 `pi-orion:context`。
 
 配置按以下顺序合并，后者覆盖前者：
 
 1. 默认配置
-2. 全局配置：`~/.pi/agent/codex-compact.json`
-3. 项目配置：`<cwd>/.pi/codex-compact.json`
+2. 全局配置：`~/.pi/agent/orion.json`
+3. 项目配置：`<cwd>/.pi/orion.json`
 4. 环境变量
 5. 程序化 override
 
@@ -221,22 +223,22 @@ ORION 沿用原有的结构化交接和增量合并提示；不另设可见正�
 
 还可以设置可选的绝对上限：`autoCompactTokenLimit`、`bodyAfterPrefixTokenLimit`。
 
-无效字段不会导致崩溃：会回退到默认值，并在 `/codex-compact status` / `config` 中显示 warning。
+无效字段不会导致崩溃：会回退到默认值，并在 `/orion status` 中显示 warning。
 
 ### 环境变量
 
 | 环境变量 | 对应配置 |
 | --- | --- |
-| `PI_CODEX_COMPACT_ENABLED` | `enabled`（`0/1/true/false`） |
-| `PI_CODEX_COMPACT_SCOPE` | `scope`（`total` / `body_after_prefix`） |
-| `PI_CODEX_COMPACT_PERCENT` | `autoCompactPercent` |
-| `PI_CODEX_COMPACT_TOKEN_LIMIT` | `autoCompactTokenLimit` |
-| `PI_CODEX_COMPACT_POST_TURN_PERCENT` | `postTurnPercent` |
-| `PI_CODEX_COMPACT_MEMORY_MODE` | `memoryMode` |
-| `PI_CODEX_COMPACT_FOLD_PERCENT` | `foldPercent` |
-| `PI_CODEX_COMPACT_KEEP_RECENT_TOKENS` | `keepRecentTokens` |
-| `PI_CODEX_COMPACT_USER_GOALS_TOKENS` | `retainedUserMessagesMaxTokens` |
-| `PI_CODEX_COMPACT_CACHE_FRIENDLY` | `cacheFriendlyPrefix`（`0/1/true/false`） |
+| `PI_ORION_ENABLED` | `enabled`（`0/1/true/false`） |
+| `PI_ORION_SCOPE` | `scope`（`total` / `body_after_prefix`） |
+| `PI_ORION_AUTO_COMPACT_PERCENT` | `autoCompactPercent` |
+| `PI_ORION_AUTO_COMPACT_TOKEN_LIMIT` | `autoCompactTokenLimit` |
+| `PI_ORION_POST_TURN_PERCENT` | `postTurnPercent` |
+| `PI_ORION_MEMORY_MODE` | `memoryMode` |
+| `PI_ORION_FOLD_PERCENT` | `foldPercent` |
+| `PI_ORION_KEEP_RECENT_TOKENS` | `keepRecentTokens` |
+| `PI_ORION_USER_GOALS_TOKENS` | `retainedUserMessagesMaxTokens` |
+| `PI_ORION_CACHE_FRIENDLY` | `cacheFriendlyPrefix`（`0/1/true/false`） |
 
 全局配置目录也可以通过 `PI_CODING_AGENT_DIR` 覆盖，默认是 `~/.pi/agent`。
 
@@ -250,36 +252,36 @@ ORION 沿用原有的结构化交接和增量合并提示；不另设可见正�
 
 **与 Pi 原生 `/settings`（`Auto-compact`）联动**：
 - 默认自动跟随 Pi 原生 `settings.compaction.enabled`；交互模式下通过事件驱动 `fs.watch` 监听全局 `settings.json` 变更（零轮询），在 `/settings` 中切换 `Auto-compact` 时状态栏与行为实时同步；
-- 使用 `/codex-compact auto [on|off]` 可仅对当前会话临时覆盖，不修改 Pi 全局 `settings.json`。
+- 使用 `/orion auto on` 或 `/orion auto off` 临时覆盖当前会话，不带参数只查看，不修改 Pi 全局 `settings.json`。
 
 **零依赖适配 `pi-custom-footer`**：
 - 当同时安装了 `pi-custom-footer` 时，插件会自动通过 `pi.events`（`custom-footer:discover` / `ready` / `register` / `update` / `unregister`）以 `replaces: "context"`（不硬编码 `slot`）原位替换原生上下文统计项，默认位于统计行并自动跟随 `builtIn.context` 的跨槽移动与排序覆盖，同时按本插件生效阈值动态着色（达自动/硬顶阈值 `error`、达回合末阈值 `warning`，关闭自动压缩时回退原生 `>70%`/`>90%` 告警色）；关闭插件时自动反注册恢复原生显示；
-- 未安装 `pi-custom-footer` 时，自动回退到 Pi 原生 `ctx.ui.setStatus("codex-compact", ...)` 底部状态栏，保持完全一致的显示样式。
+- 未安装 `pi-custom-footer` 时，自动回退到 Pi 原生 `ctx.ui.setStatus("orion", ...)` 底部状态栏，保持完全一致的显示样式。
 
 ## Slash 命令
 
 ```text
 /orion
-/codex-compact [auto [on|off] | status | reset-window | help]
+/orion [on | off | auto [on|off] | status | reset-window | help]
 ```
 
 | 命令 | 作用 |
 | --- | --- |
 | `/orion` | 只读查看当前窗口的最近工具活动（不切换开关） |
-| `/codex-compact` | 切换**插件总开关**（关闭后完全退回 Pi 原生压缩与原生状态栏显示） |
-| `/codex-compact auto [on\|off]` | 切换或显式设定**当前会话自动压缩开关**（默认跟随 Pi `/settings`，不改全局文件） |
-| `/codex-compact status` | 显示插件开关、自动压缩状态、当前窗口、生效配置、配置来源与 warning |
-| `/codex-compact reset-window` | 重置当前窗口基线 |
-| `/codex-compact help` | 显示帮助 |
+| `/orion on`、`/orion off` | 显式开启或关闭 ORION（关闭后完全退回 Pi 原生压缩与原生状态栏显示） |
+| `/orion auto [on\|off]` | 查看或显式设定**当前会话自动压缩开关**（默认跟随 Pi `/settings`，不改全局文件） |
+| `/orion status` | 显示插件开关、自动压缩状态、当前窗口、生效配置、配置来源与 warning |
+| `/orion reset-window` | 重置当前窗口基线 |
+| `/orion help` | 显示帮助 |
 
 手动压缩直接使用 Pi 原生 `/compact [instructions]`（插件启用期间自动由本插件接管）。
 
 示例：
 
 ```text
-/codex-compact
-/codex-compact auto off
-/codex-compact status
+/orion
+/orion auto off
+/orion status
 ```
 
 ## 测试

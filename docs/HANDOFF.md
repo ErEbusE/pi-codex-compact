@@ -1,6 +1,6 @@
 # 主会话与执行者协作与交接手册（HANDOFF）
 
-> - **Project**: `pi-codex-compact`（codename: **ORION**）
+> - **Project**: **ORION**（Pi package: `pi-orion`）
 > - **Status**: Active（活协作协议与派发手册）
 > - **Synced-Baseline**: `cc1bbfe`（2026-12-15）
 > - **SSOT-Pointers**: Worker 调度 CLI 参数以 `scripts/dispatch-worker.mjs` 为准；设计目的见 `docs/DESIGN.md`，架构与编码不变量以 `docs/ARCHITECTURE.md` 为准；历史评审见 `docs/reviews/README.md`

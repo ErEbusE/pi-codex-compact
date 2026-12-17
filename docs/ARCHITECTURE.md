@@ -55,10 +55,12 @@ ORION 是 Pi 的工作记忆与证据管理扩展。**用途**说明模型想查
 
 ## 2. 模块架构与依赖边界
 
+包名 `pi-orion`。配置文件 `orion.json`、环境变量 `PI_ORION_*`、命令 `/orion` 各有单一入口。页脚项为 `pi-orion:context`。这些界面名称独立于会话持久化协议：`details.source` 和窗口条目的 `customType` 仍使用既有固定值，以免当前分支的证据索引与窗口基线失效。无需改写 JSONL。
+
 | 模块 | 职责与核心导出 | 允许依赖 |
 | --- | --- | --- |
 | `src/types.ts` | 全部共享结构化类型契约（单一事实源） | 零依赖（纯 TypeScript 类型） |
-| `src/config.ts` | 默认配置、全局/项目配置读取与校验、环境变量覆盖、`modelOverrides` 深合并与每模型解析（`DEFAULT_CODEX_COMPACT_CONFIG`、`validateConfig`、`loadCodexCompactConfig`、`resolveModelCompactConfig`） | `node:fs`、`node:os`、`node:path`、`./types.ts` |
+| `src/config.ts` | 默认配置、全局/项目配置读取与校验、环境变量覆盖、`modelOverrides` 深合并与每模型解析（`DEFAULT_ORION_CONFIG`、`validateConfig`、`loadOrionConfig`、`resolveModelCompactConfig`） | `node:fs`、`node:os`、`node:path`、`./types.ts` |
 | `src/token-window.ts` | 窗口状态机（`WindowState`）、基线记录、窗口推进、Token 估算与触发决策（`WINDOW_STATE_CUSTOM_TYPE`、`restoreWindowStateFromEntries`、`estimateActiveContextTokens`、`recordServerUsageBaseline`、`advanceWindowState`、`computeContextWindowStatus`、`evaluateCompactionTrigger`） | `node:buffer`、`history`、`types` |
 | `src/working-memory.ts` | 请求资源提示、模型工具、折叠资格、交接控制组校验 | `history`、`token-window`、`observation-label` 及 `config`、`types` 的类型 |
 | `src/observation-label.ts` | 从当前投影提取工具来源、可选的公开用途与未折叠助手答复的可见文本预览 | 类型 |
@@ -66,8 +68,8 @@ ORION 是 Pi 的工作记忆与证据管理扩展。**用途**说明模型想查
 | `src/history-retention.ts` | 简易会话投影（含 `context_edit` / compaction `systemMessage` / `custom_message` / `branch_summary`）、合法切点查找、混合保留规划（含巨型 `thinking` 分流与最后纯文本回复有界兜底）、用户原话锚点提取、文件操作累积追踪（canonical 绝对路径去重 + 摘要相对路径格式化 + opt-in `fileTools`）、最终摘要格式化与块幂等净化（`buildSimpleProjection`、`isValidCutPointMessage`、`extractFileOpsFromToolInvocation`、`extractFileOperations`、`formatTrackedPathForDisplay`、`extractRetainedUserGoals`、`extractRetainedLastAssistantResponse`、`buildHybridRetentionPlan`、`stripStandaloneBlockTag`、`formatCompactionSummary`） | `node:path`、`node:url`、`./token-window.ts`、`./types.ts` |
 | `src/summarizer.ts` | 缓存友好同前缀请求构造、Pi 兼容消息转换、事前大工具输出裁剪、分层上下文溢出与回退资格分类（HTTP 状态码关联 + 上游分类器委托 + 本地收紧回退）、成组去头重试、增量更新 Prompt、截断/空响应/toolUse 校验、序列化文本兜底（`convertAgentMessagesToLlm`、`preTrimLargeToolResults`、`dropOldestMessageGroup`、`serializeMessagesForFallback`、`extractCorrelatedHttpStatus`、`classifyContextOverflow`、`classifyFallbackEligibility`、`isContextOverflowErrorMessage`、`summarizeForCompaction`） | 仅 `./types.ts` |
 | `src/history.ts` | 当前分支的折叠凭据、历史检索、文件索引与 Codemode 只读工具 | `node:path`、类型 |
-| `src/ui-status.ts` | TUI 状态栏格式化（插件开+自动开 `7.6%/1.0M (auto 0)`、插件开+自动关 `7.6%/1.0M (0)`、插件关返回 `undefined` 交还原生，以及阈值着色 `resolveStatusBarColor`）、`pi-custom-footer` 事件常量、详细报告格式化、`/codex-compact` 参数解析与补全（无参切换插件开关 + `auto [on|off]` / `status` / `reset-window` / `help`） | 仅 `./types.ts` |
-| `src/index.ts` | Pi Extension 入口与适配器层：导出工厂 `createCodexCompactExtension(deps?)` 与默认实例，绑定 Pi 事件与可选工作记忆工具（含运行时嵌套调用文件追踪 `tool_execution_start` / `tool_result` / `tool_execution_end`）、`/orion` 活动视图、`/codex-compact` 管理命令（含 Tab 补全）、Pi 原生 `Auto-compact` 设置联动（`pi.getSettings()` + 事件驱动 `fs.watch` 绕行监听 `settings.json`）与可选 `pi-custom-footer` 零依赖事件桥接（插件关闭时自动 `unregister` 交还原生显示），通过 `onResponse` 关联 HTTP 状态并运行时懒加载根入口 `@earendil-works/pi-ai` 分类器，桥接 `ctx.modelRegistry.streamSimple` 与会话条目持久化 | `node:fs`、`node:os`、`node:path` 及内部 `./*.ts`（零静态 `@earendil-works/*` 导入；仅运行时 `import("@earendil-works/pi-ai")` 懒加载兜底） |
+| `src/ui-status.ts` | TUI 状态栏格式化（插件开+自动开 `7.6%/1.0M (auto 0)`、插件开+自动关 `7.6%/1.0M (0)`、插件关返回 `undefined` 交还原生，以及阈值着色 `resolveStatusBarColor`）、`pi-custom-footer` 事件常量、详细报告格式化、`/orion` 参数解析与补全（无参只读 + `on` / `off` / `auto [on\|off]` / `status` / `reset-window` / `help`） | 仅 `./types.ts` |
+| `src/index.ts` | Pi Extension 入口与适配器层：导出工厂 `createOrionExtension(deps?)` 与默认实例，绑定 Pi 事件与可选工作记忆工具（含运行时嵌套调用文件追踪 `tool_execution_start` / `tool_result` / `tool_execution_end`）、`/orion` 活动与管理命令（含 Tab 补全）、Pi 原生 `Auto-compact` 设置联动（`pi.getSettings()` + 事件驱动 `fs.watch` 绕行监听 `settings.json`）与可选 `pi-custom-footer` 零依赖事件桥接（插件关闭时自动 `unregister` 交还原生显示），通过 `onResponse` 关联 HTTP 状态并运行时懒加载根入口 `@earendil-works/pi-ai` 分类器，桥接 `ctx.modelRegistry.streamSimple` 与会话条目持久化 | `node:fs`、`node:os`、`node:path` 及内部 `./*.ts`（零静态 `@earendil-works/*` 导入；仅运行时 `import("@earendil-works/pi-ai")` 懒加载兜底） |
 
 **依赖方向约束**：`types.ts` 位于最底层；`config` / `token-window` / `summarizer` / `ui-status` 互不循环依赖；`history-retention` 单向复用 `token-window` 的估算函数；`index.ts` 作为唯一装配层汇总所有核心模块。
 
@@ -78,7 +80,7 @@ ORION 是 Pi 的工作记忆与证据管理扩展。**用途**说明模型想查
 `src/index.ts` 通过单调递增的 `sessionEpoch`（防止跨分支/重载脏写入）和 `activeCompactionToken`（防止同会话并发重入）协调以下生命周期钩子（另订阅 `tool_execution_start` / `tool_result` / `tool_execution_end` 维护有界运行时嵌套调用文件操作缓存，并在 `session_start` / `session_tree` / `session_shutdown` 时清理或按分支剪枝）：
 
 1. **`session_start`**
-   - 递增 `sessionEpoch`，调用 `loadCodexCompactConfig({ cwd, override })` 加载合并配置并记录 sources/warnings；
+   - 递增 `sessionEpoch`，调用 `loadOrionConfig({ cwd, override })` 加载合并配置并记录 sources/warnings；
    - 清空降窗与活动压缩状态，调用 `restoreWindowStateFromEntries()` 从当前分支恢复 `WindowState`；
    - 存在配置 warning 时提示用户，刷新状态栏，并通过 `pi.events` 发现/注册可选的 `pi-custom-footer` 页脚替换项（`replaces: "context"`、不显式固定 `slot` 以跟随 `context` 生效插槽与排序，按本插件生效阈值动态同步 `color`）。
 2. **`session_tree`**（分支切换 / 会话树导航）
@@ -114,7 +116,7 @@ ORION 是 Pi 的工作记忆与证据管理扩展。**用途**说明模型想查
    - **禁止**使用 `enum`、`namespace`、构造函数参数属性（`constructor(private x: number)`）等非擦除语法；统一使用 string union / `as const` 与显式字段声明。
 2. **宿主隔离与可测性**
    - 核心模块禁止运行时导入 `@earendil-works/*`。宿主适配器 `src/index.ts` 仅按需动态加载 Pi 错误分类器，缺失时走本地回退；默认测试不依赖宿主安装；
-   - `src/index.ts` 必须保持可依赖注入的工厂签名 `createCodexCompactExtension(deps?)`，以便模拟 `pi` / `ctx` / `summarize` / `now`。
+   - `src/index.ts` 必须保持可依赖注入的工厂签名 `createOrionExtension(deps?)`，以便模拟 `pi` / `ctx` / `summarize` / `now`。
 3. **验证门禁**
    - 单元测试使用 Node 内置 `node:test` + `node:assert/strict`，`npm test`（`node --test test/*.test.ts`）必须 100% 通过且保持秒级完成；
    - `npm run check:memory` 用本地模拟服务核验实际请求和落盘：交接正文仅一份、文件按需可查、嵌套记录可补齐且 Codemode 可筛选历史；不连接模型服务。
@@ -132,7 +134,7 @@ ORION 是 Pi 的工作记忆与证据管理扩展。**用途**说明模型想查
 | 新增触发阶段或触发策略 | 1) `src/types.ts` 扩展 `TriggerPhase` / `TriggerAction` → 2) `src/token-window.ts` 在 `evaluateCompactionTrigger()` 中明确优先级 → 3) `src/index.ts` 编排调用并遵守 `sessionEpoch` 与 `activeCompactionToken` 守卫 |
 | 新增消息角色或对齐新 Pi 协议 | 1) `src/types.ts` 补齐结构化字段 → 2) 同步更新 `src/history-retention.ts`（投影/切点）、`src/token-window.ts`（估算）与 `src/summarizer.ts`（`convertAgentMessagesToLlm` / 序列化）→ 3) 增加 Pi 协议对齐单测 |
 | 新增文件/目标过滤规则 | 在 `src/history-retention.ts` 增量维护工具白名单与低信号短语表，确保不引入误报或遗漏 `codemode` 嵌套调用 |
-| 新增 Slash 子命令或状态字段 | 1) `src/ui-status.ts` 扩展 `CodexCompactSubcommand`、解析与帮助文本 → 2) `src/index.ts` 接入处理分支 → 3) 同步 `README.md` 与本文档第 2 节 |
+| 新增 Slash 子命令或状态字段 | 1) `src/ui-status.ts` 扩展 `OrionSubcommand`、解析与帮助文本 → 2) `src/index.ts` 接入处理分支 → 3) 同步 `README.md` 与本文档第 2 节 |
 
 ---
 

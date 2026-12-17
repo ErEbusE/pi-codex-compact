@@ -1,5 +1,5 @@
 /**
- * Configuration loading, validation, and per-model resolution for pi-codex-compact.
+ * Configuration loading, validation, and per-model resolution for ORION.
  *
  * This module intentionally depends only on Node built-ins and the shared type
  * contracts in ./types.ts so it can run under Node's native TypeScript support
@@ -22,7 +22,7 @@ import type {
 export type MemoryMode = "automatic" | "meter" | "collaborative" | "autonomous";
 export type ExtensionConfig = CodexCompactConfig & { memoryMode: MemoryMode; foldPercent: number };
 
-export const DEFAULT_CODEX_COMPACT_CONFIG: ExtensionConfig = {
+export const DEFAULT_ORION_CONFIG: ExtensionConfig = {
 	memoryMode: "automatic",
 	enabled: true,
 	scope: "total",
@@ -75,7 +75,7 @@ function describeValue(value: unknown): string {
 
 function cloneDefaultConfig(): ExtensionConfig {
 	return {
-		...DEFAULT_CODEX_COMPACT_CONFIG,
+		...DEFAULT_ORION_CONFIG,
 		fileTools: [],
 		modelOverrides: {},
 	};
@@ -361,7 +361,7 @@ export function validateConfig(raw: unknown): { config: ExtensionConfig; warning
 	}
 
 	if (hasOwn(raw, "enabled")) {
-		config.enabled = readBoolean(raw.enabled, "enabled", DEFAULT_CODEX_COMPACT_CONFIG.enabled, warnings);
+		config.enabled = readBoolean(raw.enabled, "enabled", DEFAULT_ORION_CONFIG.enabled, warnings);
 	}
 	if (hasOwn(raw, "memoryMode")) {
 		const mode = raw.memoryMode;
@@ -378,7 +378,7 @@ export function validateConfig(raw: unknown): { config: ExtensionConfig; warning
 		config.autoCompactPercent = readPercentage(
 			raw.autoCompactPercent,
 			"autoCompactPercent",
-			DEFAULT_CODEX_COMPACT_CONFIG.autoCompactPercent,
+			DEFAULT_ORION_CONFIG.autoCompactPercent,
 			1,
 			100,
 			warnings,
@@ -400,7 +400,7 @@ export function validateConfig(raw: unknown): { config: ExtensionConfig; warning
 		config.hardWindowPercent = readPercentage(
 			raw.hardWindowPercent,
 			"hardWindowPercent",
-			DEFAULT_CODEX_COMPACT_CONFIG.hardWindowPercent,
+			DEFAULT_ORION_CONFIG.hardWindowPercent,
 			1,
 			100,
 			warnings,
@@ -410,20 +410,20 @@ export function validateConfig(raw: unknown): { config: ExtensionConfig; warning
 		config.postTurnPercent = readPercentage(
 			raw.postTurnPercent,
 			"postTurnPercent",
-			DEFAULT_CODEX_COMPACT_CONFIG.postTurnPercent,
+			DEFAULT_ORION_CONFIG.postTurnPercent,
 			0,
 			100,
 			warnings,
 		);
 	}
 	if (hasOwn(raw, "foldPercent")) {
-		config.foldPercent = readPercentage(raw.foldPercent, "foldPercent", DEFAULT_CODEX_COMPACT_CONFIG.foldPercent, 0, 100, warnings);
+		config.foldPercent = readPercentage(raw.foldPercent, "foldPercent", DEFAULT_ORION_CONFIG.foldPercent, 0, 100, warnings);
 	}
 	if (hasOwn(raw, "modelDownshiftEnabled")) {
 		config.modelDownshiftEnabled = readBoolean(
 			raw.modelDownshiftEnabled,
 			"modelDownshiftEnabled",
-			DEFAULT_CODEX_COMPACT_CONFIG.modelDownshiftEnabled,
+			DEFAULT_ORION_CONFIG.modelDownshiftEnabled,
 			warnings,
 		);
 	}
@@ -431,7 +431,7 @@ export function validateConfig(raw: unknown): { config: ExtensionConfig; warning
 		config.keepRecentTokens = readNonNegativeInt(
 			raw.keepRecentTokens,
 			"keepRecentTokens",
-			DEFAULT_CODEX_COMPACT_CONFIG.keepRecentTokens,
+			DEFAULT_ORION_CONFIG.keepRecentTokens,
 			warnings,
 		);
 	}
@@ -439,7 +439,7 @@ export function validateConfig(raw: unknown): { config: ExtensionConfig; warning
 		config.retainedUserMessagesMaxTokens = readNonNegativeInt(
 			raw.retainedUserMessagesMaxTokens,
 			"retainedUserMessagesMaxTokens",
-			DEFAULT_CODEX_COMPACT_CONFIG.retainedUserMessagesMaxTokens,
+			DEFAULT_ORION_CONFIG.retainedUserMessagesMaxTokens,
 			warnings,
 		);
 	}
@@ -447,7 +447,7 @@ export function validateConfig(raw: unknown): { config: ExtensionConfig; warning
 		config.cacheFriendlyPrefix = readBoolean(
 			raw.cacheFriendlyPrefix,
 			"cacheFriendlyPrefix",
-			DEFAULT_CODEX_COMPACT_CONFIG.cacheFriendlyPrefix,
+			DEFAULT_ORION_CONFIG.cacheFriendlyPrefix,
 			warnings,
 		);
 	}
@@ -455,7 +455,7 @@ export function validateConfig(raw: unknown): { config: ExtensionConfig; warning
 		config.preTrimToolResultMaxChars = readNonNegativeInt(
 			raw.preTrimToolResultMaxChars,
 			"preTrimToolResultMaxChars",
-			DEFAULT_CODEX_COMPACT_CONFIG.preTrimToolResultMaxChars,
+			DEFAULT_ORION_CONFIG.preTrimToolResultMaxChars,
 			warnings,
 		);
 	}
@@ -463,7 +463,7 @@ export function validateConfig(raw: unknown): { config: ExtensionConfig; warning
 		config.maxOverflowDropRetries = readNonNegativeInt(
 			raw.maxOverflowDropRetries,
 			"maxOverflowDropRetries",
-			DEFAULT_CODEX_COMPACT_CONFIG.maxOverflowDropRetries,
+			DEFAULT_ORION_CONFIG.maxOverflowDropRetries,
 			warnings,
 		);
 	}
@@ -471,7 +471,7 @@ export function validateConfig(raw: unknown): { config: ExtensionConfig; warning
 		config.fallbackToSerializedTranscript = readBoolean(
 			raw.fallbackToSerializedTranscript,
 			"fallbackToSerializedTranscript",
-			DEFAULT_CODEX_COMPACT_CONFIG.fallbackToSerializedTranscript,
+			DEFAULT_ORION_CONFIG.fallbackToSerializedTranscript,
 			warnings,
 		);
 	}
@@ -479,7 +479,7 @@ export function validateConfig(raw: unknown): { config: ExtensionConfig; warning
 		config.summaryOutputReserveTokens = readNonNegativeInt(
 			raw.summaryOutputReserveTokens,
 			"summaryOutputReserveTokens",
-			DEFAULT_CODEX_COMPACT_CONFIG.summaryOutputReserveTokens,
+			DEFAULT_ORION_CONFIG.summaryOutputReserveTokens,
 			warnings,
 		);
 	}
@@ -487,7 +487,7 @@ export function validateConfig(raw: unknown): { config: ExtensionConfig; warning
 		config.showStatus = readBoolean(
 			raw.showStatus,
 			"showStatus",
-			DEFAULT_CODEX_COMPACT_CONFIG.showStatus,
+			DEFAULT_ORION_CONFIG.showStatus,
 			warnings,
 		);
 	}
@@ -669,7 +669,7 @@ function expandTildeDir(dirPath: string, homeDir?: string): string {
  * Resolve the Pi agent directory, respecting explicit overrides,
  * `PI_CODING_AGENT_DIR` (also set by Pi's `--agent-dir`), and leading `~`.
  */
-export function resolveCodexCompactAgentDir(
+export function resolveOrionAgentDir(
 	options: {
 		agentDir?: string;
 		env?: Record<string, string | undefined>;
@@ -691,7 +691,7 @@ export function resolveCodexCompactAgentDir(
  * Load config from the global file, project file, environment variables, and
  * an optional programmatic override (in that order).
  */
-export function loadCodexCompactConfig(
+export function loadOrionConfig(
 	options: {
 		cwd?: string;
 		agentDir?: string;
@@ -705,7 +705,7 @@ export function loadCodexCompactConfig(
 	const sources: string[] = [];
 	const env = options.env ?? process.env;
 
-	const agentDir = resolveCodexCompactAgentDir({
+	const agentDir = resolveOrionAgentDir({
 		agentDir: options.agentDir,
 		env,
 		homeDir: options.homeDir,
@@ -713,7 +713,7 @@ export function loadCodexCompactConfig(
 
 	let merged: ConfigRecord = {};
 
-	const globalPath = join(agentDir, "codex-compact.json");
+	const globalPath = join(agentDir, "orion.json");
 	const globalLayer = readConfigFile(globalPath, warnings);
 	if (globalLayer !== undefined) {
 		merged = mergeConfigLayers(merged, globalLayer);
@@ -721,7 +721,7 @@ export function loadCodexCompactConfig(
 	}
 
 	if (options.cwd && options.projectTrusted !== false) {
-		const projectPath = join(options.cwd, ".pi", "codex-compact.json");
+		const projectPath = join(options.cwd, ".pi", "orion.json");
 		const projectLayer = readConfigFile(projectPath, warnings);
 		if (projectLayer !== undefined) {
 			merged = mergeConfigLayers(merged, projectLayer);
@@ -732,18 +732,18 @@ export function loadCodexCompactConfig(
 	const envLayer: ConfigRecord = {};
 	let envApplied = false;
 
-	const envEnabled = readEnvBoolean(env, "PI_CODEX_COMPACT_ENABLED", warnings);
+	const envEnabled = readEnvBoolean(env, "PI_ORION_ENABLED", warnings);
 	if (envEnabled !== undefined) {
 		envLayer.enabled = envEnabled;
 		envApplied = true;
 	}
 
-	if (env.PI_CODEX_COMPACT_MEMORY_MODE?.trim()) {
-		envLayer.memoryMode = env.PI_CODEX_COMPACT_MEMORY_MODE.trim();
+	if (env.PI_ORION_MEMORY_MODE?.trim()) {
+		envLayer.memoryMode = env.PI_ORION_MEMORY_MODE.trim();
 		envApplied = true;
 	}
 
-	const rawScope = env.PI_CODEX_COMPACT_SCOPE;
+	const rawScope = env.PI_ORION_SCOPE;
 	if (rawScope !== undefined) {
 		const scope = rawScope.trim();
 		if (scope === "total" || scope === "body_after_prefix") {
@@ -751,48 +751,48 @@ export function loadCodexCompactConfig(
 			envApplied = true;
 		} else {
 			warnings.push(
-				`Invalid PI_CODEX_COMPACT_SCOPE=${JSON.stringify(rawScope)}; expected total or body_after_prefix. Ignoring it.`,
+				`Invalid PI_ORION_SCOPE=${JSON.stringify(rawScope)}; expected total or body_after_prefix. Ignoring it.`,
 			);
 		}
 	}
 
-	const envPercent = readEnvNumber(env, "PI_CODEX_COMPACT_PERCENT", warnings);
+	const envPercent = readEnvNumber(env, "PI_ORION_AUTO_COMPACT_PERCENT", warnings);
 	if (envPercent !== undefined) {
 		envLayer.autoCompactPercent = envPercent;
 		envApplied = true;
 	}
 
-	const envTokenLimit = readEnvNumber(env, "PI_CODEX_COMPACT_TOKEN_LIMIT", warnings);
+	const envTokenLimit = readEnvNumber(env, "PI_ORION_AUTO_COMPACT_TOKEN_LIMIT", warnings);
 	if (envTokenLimit !== undefined) {
 		envLayer.autoCompactTokenLimit = envTokenLimit;
 		envApplied = true;
 	}
 
-	const envPostTurnPercent = readEnvNumber(env, "PI_CODEX_COMPACT_POST_TURN_PERCENT", warnings);
+	const envPostTurnPercent = readEnvNumber(env, "PI_ORION_POST_TURN_PERCENT", warnings);
 	if (envPostTurnPercent !== undefined) {
 		envLayer.postTurnPercent = envPostTurnPercent;
 		envApplied = true;
 	}
 
-	const envFoldPercent = readEnvNumber(env, "PI_CODEX_COMPACT_FOLD_PERCENT", warnings);
+	const envFoldPercent = readEnvNumber(env, "PI_ORION_FOLD_PERCENT", warnings);
 	if (envFoldPercent !== undefined) {
 		envLayer.foldPercent = envFoldPercent;
 		envApplied = true;
 	}
 
-	const envKeepRecentTokens = readEnvNumber(env, "PI_CODEX_COMPACT_KEEP_RECENT_TOKENS", warnings);
+	const envKeepRecentTokens = readEnvNumber(env, "PI_ORION_KEEP_RECENT_TOKENS", warnings);
 	if (envKeepRecentTokens !== undefined) {
 		envLayer.keepRecentTokens = envKeepRecentTokens;
 		envApplied = true;
 	}
 
-	const envUserGoalsTokens = readEnvNumber(env, "PI_CODEX_COMPACT_USER_GOALS_TOKENS", warnings);
+	const envUserGoalsTokens = readEnvNumber(env, "PI_ORION_USER_GOALS_TOKENS", warnings);
 	if (envUserGoalsTokens !== undefined) {
 		envLayer.retainedUserMessagesMaxTokens = envUserGoalsTokens;
 		envApplied = true;
 	}
 
-	const envCacheFriendly = readEnvBoolean(env, "PI_CODEX_COMPACT_CACHE_FRIENDLY", warnings);
+	const envCacheFriendly = readEnvBoolean(env, "PI_ORION_CACHE_FRIENDLY", warnings);
 	if (envCacheFriendly !== undefined) {
 		envLayer.cacheFriendlyPrefix = envCacheFriendly;
 		envApplied = true;

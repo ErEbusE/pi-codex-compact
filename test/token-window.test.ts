@@ -2,7 +2,7 @@ import test from "node:test";
 import { FOLD_RECORD, RELEASE_RECORD, marker } from "../src/history.ts";
 import assert from "node:assert/strict";
 
-import { DEFAULT_CODEX_COMPACT_CONFIG, resolveModelCompactConfig, validateConfig } from "../src/config.ts";
+import { DEFAULT_ORION_CONFIG, resolveModelCompactConfig, validateConfig } from "../src/config.ts";
 import {
 	WINDOW_STATE_CUSTOM_TYPE,
 	advanceWindowState,
@@ -30,7 +30,7 @@ import type {
 } from "../src/types.ts";
 
 function makeConfig(overrides: Partial<ResolvedModelCompactConfig> = {}): ResolvedModelCompactConfig {
-	const { config } = validateConfig(DEFAULT_CODEX_COMPACT_CONFIG);
+	const { config } = validateConfig(DEFAULT_ORION_CONFIG);
 	return { ...resolveModelCompactConfig(config), ...overrides };
 }
 

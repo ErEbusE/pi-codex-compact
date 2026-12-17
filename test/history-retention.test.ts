@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { DEFAULT_CODEX_COMPACT_CONFIG, resolveModelCompactConfig, validateConfig } from "../src/config.ts";
+import { DEFAULT_ORION_CONFIG, resolveModelCompactConfig, validateConfig } from "../src/config.ts";
 import {
 	FILE_PATHS_BASE_NOTE_PREFIX,
 	GIANT_THINKING_DIVERT_THRESHOLD_TOKENS,
@@ -28,7 +28,7 @@ import type {
 } from "../src/types.ts";
 
 function makeConfig(overrides: Partial<ResolvedModelCompactConfig> = {}): ResolvedModelCompactConfig {
-	const { config } = validateConfig(DEFAULT_CODEX_COMPACT_CONFIG);
+	const { config } = validateConfig(DEFAULT_ORION_CONFIG);
 	return { ...resolveModelCompactConfig(config), ...overrides };
 }
 

@@ -5,9 +5,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
-	DEFAULT_CODEX_COMPACT_CONFIG,
-	loadCodexCompactConfig,
-	resolveCodexCompactAgentDir,
+	DEFAULT_ORION_CONFIG,
+	loadOrionConfig,
+	resolveOrionAgentDir,
 	resolveModelCompactConfig,
 	validateConfig,
 } from "../src/config.ts";
@@ -20,8 +20,8 @@ import {
 	formatCompactTokens,
 	formatDetailedStatusReport,
 	formatStatusBarText,
-	getCodexCompactArgumentCompletions,
-	parseCodexCompactCommandArgs,
+	getOrionArgumentCompletions,
+	parseOrionCommandArgs,
 	resolveStatusBarColor,
 } from "../src/ui-status.ts";
 import type {
@@ -67,7 +67,7 @@ function makeResolvedConfig(overrides: Partial<ResolvedModelCompactConfig> = {})
 }
 
 function withTempDir(run: (root: string) => void): void {
-	const root = mkdtempSync(join(tmpdir(), "pi-codex-compact-config-"));
+	const root = mkdtempSync(join(tmpdir(), "pi-orion-config-"));
 	try {
 		run(root);
 	} finally {
@@ -75,8 +75,8 @@ function withTempDir(run: (root: string) => void): void {
 	}
 }
 
-test("DEFAULT_CODEX_COMPACT_CONFIG matches the documented contract", () => {
-	assert.deepEqual(DEFAULT_CODEX_COMPACT_CONFIG, {
+test("DEFAULT_ORION_CONFIG matches the documented contract", () => {
+	assert.deepEqual(DEFAULT_ORION_CONFIG, {
 		memoryMode: "automatic",
 		enabled: true,
 		scope: "total",
@@ -103,7 +103,7 @@ test("DEFAULT_CODEX_COMPACT_CONFIG matches the documented contract", () => {
 test("validateConfig uses defaults for absent or null input", () => {
 	for (const raw of [undefined, null]) {
 		const { config, warnings } = validateConfig(raw);
-		assert.deepEqual(config, DEFAULT_CODEX_COMPACT_CONFIG);
+		assert.deepEqual(config, DEFAULT_ORION_CONFIG);
 		assert.deepEqual(warnings, []);
 	}
 });
@@ -130,7 +130,7 @@ test("validateConfig falls back field-by-field and reports warnings", () => {
 
 	const { config, warnings } = validateConfig(raw);
 
-	assert.deepEqual(config, DEFAULT_CODEX_COMPACT_CONFIG);
+	assert.deepEqual(config, DEFAULT_ORION_CONFIG);
 	for (const key of [
 		"enabled",
 		"scope",
@@ -159,7 +159,7 @@ test("validateConfig falls back field-by-field and reports warnings", () => {
 test("validateConfig handles non-object input without throwing", () => {
 	for (const raw of [42, "bad", [], true]) {
 		const { config, warnings } = validateConfig(raw);
-		assert.deepEqual(config, DEFAULT_CODEX_COMPACT_CONFIG);
+		assert.deepEqual(config, DEFAULT_ORION_CONFIG);
 		assert.equal(warnings.length, 1);
 		assert.match(warnings[0] ?? "", /expected a JSON object/);
 	}
@@ -242,24 +242,24 @@ test("validateConfig clamps hardWindowPercent to autoCompactPercent", () => {
 });
 
 test("validateConfig never mutates the exported defaults", () => {
-	const before = JSON.parse(JSON.stringify(DEFAULT_CODEX_COMPACT_CONFIG)) as unknown;
+	const before = JSON.parse(JSON.stringify(DEFAULT_ORION_CONFIG)) as unknown;
 	validateConfig({
 		enabled: false,
 		modelOverrides: { "provider/model": { keepRecentTokens: 1 } },
 	});
-	const after = JSON.parse(JSON.stringify(DEFAULT_CODEX_COMPACT_CONFIG)) as unknown;
+	const after = JSON.parse(JSON.stringify(DEFAULT_ORION_CONFIG)) as unknown;
 	assert.deepEqual(after, before);
 });
 
-test("loadCodexCompactConfig merges global, project, env, and override layers", () => {
+test("loadOrionConfig merges global, project, env, and override layers", () => {
 	withTempDir((root) => {
 		const agentDir = join(root, "agent");
 		const cwd = join(root, "project");
 		mkdirSync(agentDir, { recursive: true });
 		mkdirSync(join(cwd, ".pi"), { recursive: true });
 
-		const globalPath = join(agentDir, "codex-compact.json");
-		const projectPath = join(cwd, ".pi", "codex-compact.json");
+		const globalPath = join(agentDir, "orion.json");
+		const projectPath = join(cwd, ".pi", "orion.json");
 
 		writeFileSync(
 			globalPath,
@@ -289,14 +289,14 @@ test("loadCodexCompactConfig merges global, project, env, and override layers", 
 			"utf8",
 		);
 
-		const result = loadCodexCompactConfig({
+		const result = loadOrionConfig({
 			cwd,
 			agentDir,
 			env: {
-				PI_CODEX_COMPACT_ENABLED: "1",
-				PI_CODEX_COMPACT_SCOPE: "body_after_prefix",
-				PI_CODEX_COMPACT_PERCENT: "86",
-				PI_CODEX_COMPACT_KEEP_RECENT_TOKENS: "13000",
+				PI_ORION_ENABLED: "1",
+				PI_ORION_SCOPE: "body_after_prefix",
+				PI_ORION_AUTO_COMPACT_PERCENT: "86",
+				PI_ORION_KEEP_RECENT_TOKENS: "13000",
 			},
 			override: {
 				foldPercent: 0,
@@ -326,7 +326,7 @@ test("loadCodexCompactConfig merges global, project, env, and override layers", 
 	});
 });
 
-test("loadCodexCompactConfig rejects two-stage __proto__ config pollution", () => {
+test("loadOrionConfig rejects two-stage __proto__ config pollution", () => {
 	withTempDir((root) => {
 		const agentDir = join(root, "agent");
 		const cwd = join(root, "project");
@@ -337,14 +337,14 @@ test("loadCodexCompactConfig rejects two-stage __proto__ config pollution", () =
 			'{"__proto__":{"modelOverrides":{"a/b":{"autoCompactPercent":1}}}}',
 		) as unknown;
 		assert.deepEqual(Object.keys(poisoned as object), ["__proto__"]);
-		writeFileSync(join(agentDir, "codex-compact.json"), JSON.stringify(poisoned), "utf8");
+		writeFileSync(join(agentDir, "orion.json"), JSON.stringify(poisoned), "utf8");
 		writeFileSync(
-			join(cwd, ".pi", "codex-compact.json"),
+			join(cwd, ".pi", "orion.json"),
 			JSON.stringify({ modelOverrides: { "x/y": { keepRecentTokens: 5_000 } } }),
 			"utf8",
 		);
 
-		const result = loadCodexCompactConfig({ cwd, agentDir, env: {} });
+		const result = loadOrionConfig({ cwd, agentDir, env: {} });
 
 		assert.equal(({} as Record<string, unknown>).modelOverrides, undefined);
 		assert.equal(Object.prototype.hasOwnProperty.call(Object.prototype, "modelOverrides"), false);
@@ -355,7 +355,7 @@ test("loadCodexCompactConfig rejects two-stage __proto__ config pollution", () =
 	});
 });
 
-test("loadCodexCompactConfig merges model overrides per model and per field", () => {
+test("loadOrionConfig merges model overrides per model and per field", () => {
 	withTempDir((root) => {
 		const agentDir = join(root, "agent");
 		const cwd = join(root, "project");
@@ -363,7 +363,7 @@ test("loadCodexCompactConfig merges model overrides per model and per field", ()
 		mkdirSync(join(cwd, ".pi"), { recursive: true });
 
 		writeFileSync(
-			join(agentDir, "codex-compact.json"),
+			join(agentDir, "orion.json"),
 			JSON.stringify({
 				modelOverrides: {
 					"openai/gpt-5": { autoCompactPercent: 85, keepRecentTokens: 16_000 },
@@ -372,7 +372,7 @@ test("loadCodexCompactConfig merges model overrides per model and per field", ()
 			"utf8",
 		);
 		writeFileSync(
-			join(cwd, ".pi", "codex-compact.json"),
+			join(cwd, ".pi", "orion.json"),
 			JSON.stringify({
 				modelOverrides: {
 					"openai/gpt-5": { autoCompactPercent: 80 },
@@ -381,7 +381,7 @@ test("loadCodexCompactConfig merges model overrides per model and per field", ()
 			"utf8",
 		);
 
-		const result = loadCodexCompactConfig({ cwd, agentDir, env: {} });
+		const result = loadOrionConfig({ cwd, agentDir, env: {} });
 
 		assert.deepEqual(result.warnings, []);
 		assert.deepEqual(result.config.modelOverrides["openai/gpt-5"], {
@@ -391,58 +391,58 @@ test("loadCodexCompactConfig merges model overrides per model and per field", ()
 	});
 });
 
-test("loadCodexCompactConfig ignores missing files and warns on malformed JSON", () => {
+test("loadOrionConfig ignores missing files and warns on malformed JSON", () => {
 	withTempDir((root) => {
 		const agentDir = join(root, "agent");
 		const cwd = join(root, "project");
 		mkdirSync(agentDir, { recursive: true });
 		mkdirSync(join(cwd, ".pi"), { recursive: true });
 
-		const missing = loadCodexCompactConfig({ cwd, agentDir, env: {} });
+		const missing = loadOrionConfig({ cwd, agentDir, env: {} });
 		assert.deepEqual(missing.warnings, []);
 		assert.deepEqual(missing.sources, []);
-		assert.deepEqual(missing.config, DEFAULT_CODEX_COMPACT_CONFIG);
+		assert.deepEqual(missing.config, DEFAULT_ORION_CONFIG);
 
-		writeFileSync(join(agentDir, "codex-compact.json"), "{ not json", "utf8");
-		writeFileSync(join(cwd, ".pi", "codex-compact.json"), "[]", "utf8");
+		writeFileSync(join(agentDir, "orion.json"), "{ not json", "utf8");
+		writeFileSync(join(cwd, ".pi", "orion.json"), "[]", "utf8");
 
-		const malformed = loadCodexCompactConfig({ cwd, agentDir, env: {} });
+		const malformed = loadOrionConfig({ cwd, agentDir, env: {} });
 		assert.ok(malformed.warnings.some((warning) => warning.includes("Malformed JSON")));
 		assert.ok(malformed.warnings.some((warning) => warning.includes("expected a JSON object")));
 		assert.deepEqual(malformed.sources, []);
-		assert.deepEqual(malformed.config, DEFAULT_CODEX_COMPACT_CONFIG);
+		assert.deepEqual(malformed.config, DEFAULT_ORION_CONFIG);
 	});
 });
 
-test("loadCodexCompactConfig honors PI_CODING_AGENT_DIR for the global file", () => {
+test("loadOrionConfig honors PI_CODING_AGENT_DIR for the global file", () => {
 	withTempDir((root) => {
 		const agentDir = join(root, "custom-agent");
 		mkdirSync(agentDir, { recursive: true });
-		writeFileSync(join(agentDir, "codex-compact.json"), JSON.stringify({ postTurnPercent: 55 }), "utf8");
+		writeFileSync(join(agentDir, "orion.json"), JSON.stringify({ postTurnPercent: 55 }), "utf8");
 
-		const result = loadCodexCompactConfig({
+		const result = loadOrionConfig({
 			env: { PI_CODING_AGENT_DIR: agentDir },
 		});
 
 		assert.equal(result.config.postTurnPercent, 55);
-		assert.deepEqual(result.sources, [join(agentDir, "codex-compact.json")]);
+		assert.deepEqual(result.sources, [join(agentDir, "orion.json")]);
 		assert.deepEqual(result.warnings, []);
 	});
 });
 
-test("loadCodexCompactConfig applies valid environment overrides and warns on invalid ones", () => {
+test("loadOrionConfig applies valid environment overrides and warns on invalid ones", () => {
 	withTempDir((root) => {
-		const result = loadCodexCompactConfig({
+		const result = loadOrionConfig({
 			agentDir: join(root, "missing-agent"),
 			env: {
-				PI_CODEX_COMPACT_ENABLED: "maybe",
-				PI_CODEX_COMPACT_FOLD_PERCENT: "64",
-				PI_CODEX_COMPACT_PERCENT: "abc",
-				PI_CODEX_COMPACT_SCOPE: "bad-scope",
-				PI_CODEX_COMPACT_CACHE_FRIENDLY: "false",
-				PI_CODEX_COMPACT_KEEP_RECENT_TOKENS: "20000",
-				PI_CODEX_COMPACT_USER_GOALS_TOKENS: "2500",
-				PI_CODEX_COMPACT_TOKEN_LIMIT: "64000",
+				PI_ORION_ENABLED: "maybe",
+				PI_ORION_FOLD_PERCENT: "64",
+				PI_ORION_AUTO_COMPACT_PERCENT: "abc",
+				PI_ORION_SCOPE: "bad-scope",
+				PI_ORION_CACHE_FRIENDLY: "false",
+				PI_ORION_KEEP_RECENT_TOKENS: "20000",
+				PI_ORION_USER_GOALS_TOKENS: "2500",
+				PI_ORION_AUTO_COMPACT_TOKEN_LIMIT: "64000",
 			},
 		});
 
@@ -453,15 +453,15 @@ test("loadCodexCompactConfig applies valid environment overrides and warns on in
 		assert.equal(result.config.retainedUserMessagesMaxTokens, 2_500);
 		assert.equal(result.config.autoCompactTokenLimit, 64_000);
 		assert.deepEqual(result.sources, ["env"]);
-		assert.ok(result.warnings.some((warning) => warning.includes("PI_CODEX_COMPACT_ENABLED")));
-		assert.ok(result.warnings.some((warning) => warning.includes("PI_CODEX_COMPACT_PERCENT")));
-		assert.ok(result.warnings.some((warning) => warning.includes("PI_CODEX_COMPACT_SCOPE")));
+		assert.ok(result.warnings.some((warning) => warning.includes("PI_ORION_ENABLED")));
+		assert.ok(result.warnings.some((warning) => warning.includes("PI_ORION_AUTO_COMPACT_PERCENT")));
+		assert.ok(result.warnings.some((warning) => warning.includes("PI_ORION_SCOPE")));
 	});
 });
 
 test("resolveModelCompactConfig applies exact per-model overrides", () => {
 	const config: CodexCompactConfig = {
-		...DEFAULT_CODEX_COMPACT_CONFIG,
+		...DEFAULT_ORION_CONFIG,
 		modelOverrides: {
 			"provider/model-a": {
 				autoCompactPercent: 77,
@@ -495,7 +495,7 @@ test("resolveModelCompactConfig applies exact per-model overrides", () => {
 
 test("resolveModelCompactConfig re-enforces percentage invariants after overrides", () => {
 	const config: CodexCompactConfig = {
-		...DEFAULT_CODEX_COMPACT_CONFIG,
+		...DEFAULT_ORION_CONFIG,
 		autoCompactPercent: 90,
 		hardWindowPercent: 95,
 		postTurnPercent: 80,
@@ -524,9 +524,9 @@ test("resolveModelCompactConfig re-enforces percentage invariants after override
 });
 
 test("STATUS_KEY and custom-footer constants are stable", () => {
-	assert.equal(STATUS_KEY, "codex-compact");
-	assert.equal(CUSTOM_FOOTER_ITEM_ID, "pi-codex-compact:context");
-	assert.equal(CUSTOM_FOOTER_SOURCE, "pi-codex-compact");
+	assert.equal(STATUS_KEY, "orion");
+	assert.equal(CUSTOM_FOOTER_ITEM_ID, "pi-orion:context");
+	assert.equal(CUSTOM_FOOTER_SOURCE, "pi-orion");
 	assert.equal(CUSTOM_FOOTER_EVENTS.register, "custom-footer:register");
 	assert.equal(CUSTOM_FOOTER_EVENTS.update, "custom-footer:update");
 	assert.equal(CUSTOM_FOOTER_EVENTS.unregister, "custom-footer:unregister");
@@ -788,7 +788,7 @@ test("formatDetailedStatusReport includes extension/auto-compact state, config s
 		autoCompactEnabled: false,
 		autoCompactSource: "session override",
 		nativeAutoCompactEnabled: true,
-		configSources: ["~/.pi/agent/codex-compact.json", "env"],
+		configSources: ["~/.pi/agent/orion.json", "env"],
 		status: makeStatus({
 			activeContextTokens: 62_000,
 			usagePercent: 62,
@@ -811,7 +811,7 @@ test("formatDetailedStatusReport includes extension/auto-compact state, config s
 		"Hard limit: 95000 tokens (95%)",
 		"Retention: keep recent 12000 tokens · user goals 4000 tokens",
 		"Pending downshift: big/model",
-		"Config sources: ~/.pi/agent/codex-compact.json, env",
+		"Config sources: ~/.pi/agent/orion.json, env",
 		"Config warnings:",
 		"bad field value",
 	]) {
@@ -839,72 +839,69 @@ test("formatDetailedStatusReport reports defaults and none when optional details
 	assert.ok(report.includes("Model: unknown"));
 });
 
-test("parseCodexCompactCommandArgs maps empty args to toggle and recognizes streamlined subcommands", () => {
-	assert.deepEqual(parseCodexCompactCommandArgs(""), { subcommand: "toggle", rest: "" });
-	assert.deepEqual(parseCodexCompactCommandArgs("   "), { subcommand: "toggle", rest: "" });
-	assert.deepEqual(parseCodexCompactCommandArgs("/codex-compact"), { subcommand: "toggle", rest: "" });
-	assert.deepEqual(parseCodexCompactCommandArgs("auto"), { subcommand: "auto", rest: "" });
-	assert.deepEqual(parseCodexCompactCommandArgs("auto off"), { subcommand: "auto", rest: "off" });
-	assert.deepEqual(parseCodexCompactCommandArgs("AUTO  on "), { subcommand: "auto", rest: "on" });
-	assert.deepEqual(parseCodexCompactCommandArgs("status"), { subcommand: "status", rest: "" });
-	assert.deepEqual(parseCodexCompactCommandArgs("reset-window"), {
-		subcommand: "reset-window",
-		rest: "",
-	});
-	assert.deepEqual(parseCodexCompactCommandArgs("help"), { subcommand: "help", rest: "" });
-	assert.deepEqual(parseCodexCompactCommandArgs("/codex-compact reset-window"), {
-		subcommand: "reset-window",
-		rest: "",
-	});
-	// Removed redundant subcommands fall back to help
-	for (const removed of ["now", "config", "toggle", "on", "off", "bogus"]) {
-		assert.equal(parseCodexCompactCommandArgs(removed).subcommand, "help");
+test("only explicit /orion changes affect settings", () => {
+	for (const args of ["", "   "]) {
+		assert.deepEqual(parseOrionCommandArgs(args), { subcommand: "activity", rest: "" });
 	}
-	assert.deepEqual(parseCodexCompactCommandArgs("/codex-compact bogus extra"), {
-		subcommand: "help",
-		rest: "extra",
+	for (const subcommand of ["on", "off", "auto", "status", "reset-window", "help"]) {
+		assert.deepEqual(parseOrionCommandArgs(subcommand), { subcommand, rest: "" });
+	}
+	assert.deepEqual(parseOrionCommandArgs("AUTO  ON "), { subcommand: "auto", rest: "on" });
+	assert.deepEqual(parseOrionCommandArgs("auto off"), { subcommand: "auto", rest: "off" });
+	for (const invalid of ["toggle", "off extra", "reset-window now", "bogus"]) {
+		assert.equal(parseOrionCommandArgs(invalid).subcommand, "help");
+	}
+});
+
+test("legacy files and environment names do not affect ORION", () => {
+	withTempDir((agentDir) => {
+		writeFileSync(join(agentDir, "codex-compact.json"), '{"enabled":false}', "utf8");
+		const result = loadOrionConfig({ agentDir, env: { PI_CODEX_COMPACT_MEMORY_MODE: "collaborative" } });
+		assert.deepEqual(result.sources, []);
+		assert.equal(result.config.enabled, true);
+		assert.equal(result.config.memoryMode, "automatic");
 	});
 });
 
-test("getCodexCompactArgumentCompletions suggests subcommands and auto on/off", () => {
-	const all = getCodexCompactArgumentCompletions("");
+test("getOrionArgumentCompletions suggests subcommands and auto on/off", () => {
+	const all = getOrionArgumentCompletions("");
 	assert.deepEqual(
 		all?.map((i) => i.value),
-		["auto", "status", "reset-window", "help"],
+		["on", "off", "auto", "status", "reset-window", "help"],
 	);
 	assert.deepEqual(
-		getCodexCompactArgumentCompletions("st")?.map((i) => i.value),
+		getOrionArgumentCompletions("st")?.map((i) => i.value),
 		["status"],
 	);
 	assert.deepEqual(
-		getCodexCompactArgumentCompletions("auto ")?.map((i) => i.value),
+		getOrionArgumentCompletions("auto ")?.map((i) => i.value),
 		["auto on", "auto off"],
 	);
 	assert.deepEqual(
-		getCodexCompactArgumentCompletions("auto of")?.map((i) => i.value),
+		getOrionArgumentCompletions("auto of")?.map((i) => i.value),
 		["auto off"],
 	);
-	assert.equal(getCodexCompactArgumentCompletions("status "), null);
-	assert.equal(getCodexCompactArgumentCompletions("zzz"), null);
+	assert.equal(getOrionArgumentCompletions("status "), null);
+	assert.equal(getOrionArgumentCompletions("zzz"), null);
 });
 
 test("formatCommandHelp lists usage and streamlined subcommands", () => {
 	const help = formatCommandHelp();
-	assert.ok(help.includes("/codex-compact"));
+	assert.ok(help.includes("/orion"));
 	assert.ok(help.includes("/compact"));
-	for (const subcommand of ["auto [on|off]", "status", "reset-window", "help"]) {
+	for (const subcommand of ["on / off", "auto [on|off]", "status", "reset-window", "help"]) {
 		assert.ok(help.includes(subcommand), `expected help to mention ${subcommand}`);
 	}
 });
 
-test("resolveCodexCompactAgentDir expands tilde and loadCodexCompactConfig honors projectTrusted", () => {
+test("resolveOrionAgentDir expands tilde and loadOrionConfig honors projectTrusted", () => {
 	withTempDir((root) => {
 		assert.equal(
-			resolveCodexCompactAgentDir({ agentDir: "~/pi-profile", homeDir: root }),
+			resolveOrionAgentDir({ agentDir: "~/pi-profile", homeDir: root }),
 			join(root, "pi-profile"),
 		);
 		assert.equal(
-			resolveCodexCompactAgentDir({ env: { PI_CODING_AGENT_DIR: "~/env-profile" }, homeDir: root }),
+			resolveOrionAgentDir({ env: { PI_CODING_AGENT_DIR: "~/env-profile" }, homeDir: root }),
 			join(root, "env-profile"),
 		);
 
@@ -913,23 +910,23 @@ test("resolveCodexCompactAgentDir expands tilde and loadCodexCompactConfig honor
 		mkdirSync(agentDir, { recursive: true });
 		mkdirSync(join(projectDir, ".pi"), { recursive: true });
 		writeFileSync(
-			join(projectDir, ".pi", "codex-compact.json"),
+			join(projectDir, ".pi", "orion.json"),
 			JSON.stringify({ autoCompactPercent: 55 }),
 			"utf8",
 		);
 
-		const untrusted = loadCodexCompactConfig({
+		const untrusted = loadOrionConfig({
 			cwd: projectDir,
 			agentDir,
 			projectTrusted: false,
 			env: {},
 		});
-		assert.equal(untrusted.config.autoCompactPercent, DEFAULT_CODEX_COMPACT_CONFIG.autoCompactPercent);
+		assert.equal(untrusted.config.autoCompactPercent, DEFAULT_ORION_CONFIG.autoCompactPercent);
 		assert.deepEqual(untrusted.sources, []);
 	});
 });
 
-test("validateConfig and loadCodexCompactConfig validate, deduplicate, merge, and trust-gate opt-in fileTools", () => {
+test("validateConfig and loadOrionConfig validate, deduplicate, merge, and trust-gate opt-in fileTools", () => {
 	const { config, warnings } = validateConfig({
 		fileTools: [
 			{ name: "mcp__filesystem__read_file", operation: "read", pathArgument: "path" },
@@ -956,7 +953,7 @@ test("validateConfig and loadCodexCompactConfig validate, deduplicate, merge, an
 		mkdirSync(agentDir, { recursive: true });
 		mkdirSync(join(projectDir, ".pi"), { recursive: true });
 		writeFileSync(
-			join(agentDir, "codex-compact.json"),
+			join(agentDir, "orion.json"),
 			JSON.stringify({
 				fileTools: [
 					{ name: "mcp__fs__read", operation: "read", pathArgument: "path" },
@@ -966,7 +963,7 @@ test("validateConfig and loadCodexCompactConfig validate, deduplicate, merge, an
 			"utf8",
 		);
 		writeFileSync(
-			join(projectDir, ".pi", "codex-compact.json"),
+			join(projectDir, ".pi", "orion.json"),
 			JSON.stringify({
 				fileTools: [
 					{ name: "mcp__fs__read", operation: "read", pathArgument: "paths" },
@@ -976,7 +973,7 @@ test("validateConfig and loadCodexCompactConfig validate, deduplicate, merge, an
 			"utf8",
 		);
 
-		const trusted = loadCodexCompactConfig({
+		const trusted = loadOrionConfig({
 			cwd: projectDir,
 			agentDir,
 			projectTrusted: true,
@@ -988,7 +985,7 @@ test("validateConfig and loadCodexCompactConfig validate, deduplicate, merge, an
 			{ name: "mcp__fs__edit", operation: "modify", pathArgument: "file_path" },
 		]);
 
-		const untrusted = loadCodexCompactConfig({
+		const untrusted = loadOrionConfig({
 			cwd: projectDir,
 			agentDir,
 			projectTrusted: false,

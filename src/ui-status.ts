@@ -1,5 +1,5 @@
 /**
- * TUI status-line formatting and `/codex-compact` command parsing helpers.
+ * TUI status-line formatting and `/orion` command parsing helpers.
  *
  * Kept host-independent so the same formatting can be unit tested under plain
  * Node and reused by the extension entry point.
@@ -12,10 +12,10 @@ import type {
 	WindowState,
 } from "./types.ts";
 
-export const STATUS_KEY = "codex-compact";
+export const STATUS_KEY = "orion";
 
-export const CUSTOM_FOOTER_ITEM_ID = "pi-codex-compact:context";
-export const CUSTOM_FOOTER_SOURCE = "pi-codex-compact";
+export const CUSTOM_FOOTER_ITEM_ID = "pi-orion:context";
+export const CUSTOM_FOOTER_SOURCE = "pi-orion";
 export const CUSTOM_FOOTER_EVENTS = {
 	register: "custom-footer:register",
 	update: "custom-footer:update",
@@ -137,7 +137,7 @@ export function formatStatusBarText(input: {
 }
 
 /**
- * Build a multi-line human-readable report for `/codex-compact status`.
+ * Build a multi-line human-readable report for `/orion status`.
  */
 export function formatDetailedStatusReport(input: {
 	config: ResolvedModelCompactConfig;
@@ -240,12 +240,7 @@ export function formatDetailedStatusReport(input: {
 	return lines.join("\n");
 }
 
-export type CodexCompactSubcommand =
-	| "toggle"
-	| "auto"
-	| "status"
-	| "reset-window"
-	| "help";
+export type OrionSubcommand = "activity" | "on" | "off" | "auto" | "status" | "reset-window" | "help";
 
 export interface CommandAutocompleteItem {
 	value: string;
@@ -253,75 +248,33 @@ export interface CommandAutocompleteItem {
 	description?: string;
 }
 
-const EXPLICIT_SUBCOMMANDS: readonly Exclude<CodexCompactSubcommand, "toggle">[] = [
-	"auto",
-	"status",
-	"reset-window",
-	"help",
-];
-
-const SUBCOMMAND_COMPLETIONS: readonly CommandAutocompleteItem[] = [
-	{ value: "auto", label: "auto", description: "Toggle or set session auto-compaction [on|off]" },
-	{ value: "status", label: "status", description: "Show extension status, effective config, and warnings" },
+const SUBCOMMAND_COMPLETIONS = [
+	{ value: "on", label: "on", description: "Enable ORION" },
+	{ value: "off", label: "off", description: "Disable ORION and return control to Pi" },
+	{ value: "auto", label: "auto", description: "Show or set session auto-compaction [on|off]" },
+	{ value: "status", label: "status", description: "Show effective settings, sources, and warnings" },
 	{ value: "reset-window", label: "reset-window", description: "Reset the current window baseline" },
-	{ value: "help", label: "help", description: "Show command usage and examples" },
-];
+	{ value: "help", label: "help", description: "Show command usage" },
+] as const satisfies readonly (CommandAutocompleteItem & { value: Exclude<OrionSubcommand, "activity"> })[];
 
 const AUTO_ARG_COMPLETIONS: readonly CommandAutocompleteItem[] = [
 	{ value: "auto on", label: "auto on", description: "Enable auto-compaction for this session" },
 	{ value: "auto off", label: "auto off", description: "Disable auto-compaction for this session (manual /compact still uses ORION)" },
 ];
 
-function splitFirstToken(input: string): { token: string; rest: string } {
-	const trimmed = input.trim();
-	if (trimmed === "") return { token: "", rest: "" };
-	const match = /^(\S+)(?:\s+([\s\S]*))?$/.exec(trimmed);
-	return {
-		token: match?.[1] ?? "",
-		rest: (match?.[2] ?? "").trim(),
-	};
-}
-
-function asExplicitSubcommand(token: string): Exclude<CodexCompactSubcommand, "toggle"> | undefined {
-	const normalized = token.toLowerCase();
-	for (const subcommand of EXPLICIT_SUBCOMMANDS) {
-		if (subcommand === normalized) return subcommand;
-	}
-	return undefined;
+/** Pi strips the command name. Viewing activity or mistyping an option never toggles a switch. */
+export function parseOrionCommandArgs(args: string): { subcommand: OrionSubcommand; rest: string } {
+	const [token, ...argsLeft] = args.trim().toLowerCase().split(/\s+/);
+	if (!token) return { subcommand: "activity", rest: "" };
+	const item = SUBCOMMAND_COMPLETIONS.find(option => option.value === token);
+	if (!item || (argsLeft.length && token !== "auto")) return { subcommand: "help", rest: "" };
+	return { subcommand: item.value, rest: argsLeft.join(" ") };
 }
 
 /**
- * Parse the argument string passed to `/codex-compact`.
- *
- * Empty input toggles the extension on/off. Unknown subcommands fall back to
- * `help`, while trailing arguments (e.g. `on` / `off` for `auto`) are preserved
- * in `rest`.
+ * Provide argument completions for `/orion` in Pi's slash-command palette.
  */
-export function parseCodexCompactCommandArgs(args: string): {
-	subcommand: CodexCompactSubcommand;
-	rest: string;
-} {
-	const { token, rest } = splitFirstToken(args);
-	if (token === "") return { subcommand: "toggle", rest: "" };
-
-	const normalized = token.toLowerCase();
-	if (normalized === "/codex-compact" || normalized === "codex-compact") {
-		const next = splitFirstToken(rest);
-		if (next.token === "") return { subcommand: "toggle", rest: "" };
-		const subcommand = asExplicitSubcommand(next.token);
-		return subcommand
-			? { subcommand, rest: next.rest }
-			: { subcommand: "help", rest: next.rest };
-	}
-
-	const subcommand = asExplicitSubcommand(token);
-	return subcommand ? { subcommand, rest } : { subcommand: "help", rest };
-}
-
-/**
- * Provide argument completions for `/codex-compact` in Pi's slash-command palette.
- */
-export function getCodexCompactArgumentCompletions(
+export function getOrionArgumentCompletions(
 	argumentPrefix: string,
 ): CommandAutocompleteItem[] | null {
 	const trimmedStart = argumentPrefix.trimStart();
@@ -345,22 +298,13 @@ export function getCodexCompactArgumentCompletions(
 
 export function formatCommandHelp(): string {
 	return [
-		"Usage: /codex-compact [auto [on|off] | status | reset-window | help]",
-		"",
-		"Commands:",
-		"  (no args)        Toggle the ORION extension on/off (off falls back to Pi built-in).",
-		"  auto [on|off]    Toggle or set auto-compaction for this session (follows Pi /settings by default).",
-		"  status           Show extension status, auto-compact state, effective config, sources, and warnings.",
+		"Usage: /orion [on | off | auto [on|off] | status | reset-window | help]",
+		"  (no args)        Show recent activity without changing settings.",
+		"  on / off         Enable ORION or return control to Pi.",
+		"  auto [on|off]    Show or set session auto-compaction (defaults to Pi /settings).",
+		"  status           Show effective settings, sources, and warnings.",
 		"  reset-window     Reset the current window baseline.",
-		"  help             Show this help text.",
-		"",
-		"Related commands:",
-		"  /orion           Show recent tool activity without changing any settings.",
-		"  /compact [instructions]   Manual compaction (handled by ORION when enabled).",
-		"",
-		"Examples:",
-		"  /codex-compact",
-		"  /codex-compact auto off",
-		"  /codex-compact status",
+		"  help             Show this help.",
+		"Manual compaction: /compact [instructions] (handled by ORION when enabled).",
 	].join("\n");
 }

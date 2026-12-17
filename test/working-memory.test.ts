@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createCodexCompactExtension } from "../src/index.ts";
-import { loadCodexCompactConfig, validateConfig, type ExtensionConfig } from "../src/config.ts";
+import { createOrionExtension } from "../src/index.ts";
+import { loadOrionConfig, validateConfig, type ExtensionConfig } from "../src/config.ts";
 import { canInstall, suffixBudget } from "../src/commit-policy.ts";
 import { buildSimpleProjection } from "../src/history-retention.ts";
 import type { historyTool } from "../src/history.ts";
@@ -52,7 +52,7 @@ function fixture(config: Partial<ExtensionConfig> = {}, truncateFirst = 0, reaso
 			return { result: async () => ({ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Summary body" }] }) };
 		} },
 	};
-	createCodexCompactExtension({ configOverride: { memoryMode: "collaborative", ...config }, errorClassifiers: {} })({
+	createOrionExtension({ configOverride: { memoryMode: "collaborative", ...config }, errorClassifiers: {} })({
 		on: (name: string, handler: Function) => { handlers[name] = handler; },
 		registerTool: (tool: ReturnType<typeof memoryTool>) => tools.set(tool.name, tool),
 		getActiveTools: () => disabled ? [] : [MEMORY_TOOL],
@@ -105,7 +105,7 @@ function fixture(config: Partial<ExtensionConfig> = {}, truncateFirst = 0, reaso
 
 test("ORION memory is opt-in, validates configuration and can run meter-only", () => {
 	assert.equal(validateConfig({ memoryMode: "oops" }).warnings.length, 1);
-	assert.equal(loadCodexCompactConfig({ env: { PI_CODEX_COMPACT_MEMORY_MODE: "autonomous" } }).config.memoryMode, "autonomous");
+	assert.equal(loadOrionConfig({ env: { PI_ORION_MEMORY_MODE: "autonomous" } }).config.memoryMode, "autonomous");
 	for (const mode of ["automatic", "meter", "collaborative", "autonomous"] as const) {
 		const h = fixture({ memoryMode: mode });
 		h.user("hello");

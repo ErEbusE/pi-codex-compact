@@ -1,5 +1,5 @@
 {
-  "name": "pi-codex-compact",
+  "name": "pi-orion",
   "version": "0.1.0",
   "description": "ORION for Pi: working memory and evidence for long-running tasks, with visible tool purposes, reversible folds and guarded handoffs.",
   "license": "MIT",
@@ -11,6 +11,7 @@
   "keywords": [
     "pi-package",
     "pi-extension",
+    "working-memory",
     "compaction",
     "context-management"
   ],

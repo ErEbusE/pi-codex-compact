@@ -1,5 +1,5 @@
 /**
- * ORION extension entry point for Pi (package: pi-codex-compact).
+ * ORION extension entry point for Pi (package: pi-orion).
  *
  * Bridges Pi's runtime lifecycle hooks and commands to the host-independent
  * core modules. Intentionally avoids runtime imports from @earendil-works/*
@@ -12,9 +12,9 @@ import { boundaryRequest, foldDrafts, handoffHistory, hasMemoryActions, MEMORY_T
 import type { ExtensionConfig } from "./config.ts";
 import { watch as watchFs, type FSWatcher } from "node:fs";
 import {
-	DEFAULT_CODEX_COMPACT_CONFIG,
-	loadCodexCompactConfig,
-	resolveCodexCompactAgentDir,
+	DEFAULT_ORION_CONFIG,
+	loadOrionConfig,
+	resolveOrionAgentDir,
 	resolveModelCompactConfig,
 	validateConfig,
 } from "./config.ts";
@@ -67,13 +67,13 @@ import {
 	formatCommandHelp,
 	formatDetailedStatusReport,
 	formatStatusBarText,
-	getCodexCompactArgumentCompletions,
-	parseCodexCompactCommandArgs,
+	getOrionArgumentCompletions,
+	parseOrionCommandArgs,
 	resolveStatusBarColor,
 } from "./ui-status.ts";
 import type { StatusBarColor } from "./ui-status.ts";
 
-export interface CodexCompactExtensionDeps {
+export interface OrionExtensionDeps {
 	configOverride?: Partial<ExtensionConfig>;
 	agentDir?: string;
 	now?: () => number;
@@ -171,15 +171,15 @@ function flattenProjectedMessages(entries: readonly ProjectedEntryLike[]): Agent
 	return messages;
 }
 
-export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (pi: any) => void {
+export function createOrionExtension(deps?: OrionExtensionDeps): (pi: any) => void {
 	const now = deps?.now ?? Date.now;
 	const summarize = deps?.summarize ?? summarizeForCompaction;
 
-	return function codexCompactExtension(pi: any): void {
+	return function orionExtension(pi: any): void {
 		const initialValidation = validateConfig(deps?.configOverride);
 		let rawConfig: ExtensionConfig = deps?.configOverride
 			? initialValidation.config
-			: { ...DEFAULT_CODEX_COMPACT_CONFIG, fileTools: [], modelOverrides: {} };
+			: { ...DEFAULT_ORION_CONFIG, fileTools: [], modelOverrides: {} };
 		let configWarnings: string[] = [...initialValidation.warnings];
 		let configSources: string[] = deps?.configOverride ? ["override"] : [];
 		let windowState: WindowState = createInitialWindowState(null);
@@ -265,7 +265,7 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 		let lastPushedFooterColor: StatusBarColor | null = null;
 
 		function resolveAgentDir(): string {
-			return resolveCodexCompactAgentDir({ agentDir: deps?.agentDir });
+			return resolveOrionAgentDir({ agentDir: deps?.agentDir });
 		}
 
 		function resolveSessionCwd(ctx: any): string | undefined {
@@ -816,7 +816,7 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 		pi.on("session_start", (_event: any, ctx: any) => {
 			sessionEpoch++;
 			lastSettingsSyncCtx = ctx;
-			const loaded = loadCodexCompactConfig({
+			const loaded = loadOrionConfig({
 				cwd: ctx?.cwd,
 				agentDir: deps?.agentDir,
 				projectTrusted:
@@ -1288,33 +1288,28 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 		});
 
 		// =========================================================================
-		// Read-only activity and the existing administrative command.
+		// One command; only explicit settings changes have side effects.
 		// =========================================================================
 
 		if (typeof pi?.registerCommand === "function") {
 			pi.registerCommand("orion", {
-				description: "Show recent tool activity and purposes in the current view (read-only)",
-				handler: async (args: string, ctx: any) => {
-					if (args?.trim()) return notify(ctx, "Usage: /orion · Settings: /codex-compact help", "info");
-					if (!getEffectiveConfig(ctx.model).enabled) return notify(ctx, "ORION is disabled.", "info");
-					const branch = getBranchEntries(ctx);
-					notify(ctx, recentActivity({ branch, projection: project(ctx, branch) }));
-				},
-			});
-			pi.registerCommand("codex-compact", {
-				description:
-					"Toggle ORION (subcommands: auto, status, reset-window, help)",
+				description: "ORION activity and settings (status, on, off, auto, reset-window, help)",
 				getArgumentCompletions: (prefix: string) =>
-					getCodexCompactArgumentCompletions(prefix),
+					getOrionArgumentCompletions(prefix),
 				handler: async (args: string, ctx: any) => {
-					const { subcommand, rest } = parseCodexCompactCommandArgs(args ?? "");
+					const { subcommand, rest } = parseOrionCommandArgs(args ?? "");
 					const currentModel = ctx?.model as ModelLike | undefined;
 					const resolved = getEffectiveConfig(currentModel);
-					const autoState = getAutoCompactState();
-
 					switch (subcommand) {
-						case "toggle": {
-							const nextEnabled = !resolved.enabled;
+						case "activity": {
+							if (!resolved.enabled) return notify(ctx, "ORION is disabled. Use /orion on to enable it.");
+							const branch = getBranchEntries(ctx);
+							notify(ctx, recentActivity({ branch, projection: project(ctx, branch) }));
+							break;
+						}
+						case "on":
+						case "off": {
+							const nextEnabled = subcommand === "on";
 							runtimeEnabledOverride = nextEnabled;
 							syncMemoryTool(ctx);
 							if (!nextEnabled) {
@@ -1332,19 +1327,13 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 							break;
 						}
 						case "auto": {
-							const arg = rest.trim().toLowerCase();
-							let nextAuto: boolean;
-							if (arg === "") {
-								nextAuto = !autoState.enabled;
-							} else if (arg === "on") {
-								nextAuto = true;
-							} else if (arg === "off") {
-								nextAuto = false;
-							} else {
-								notify(ctx, "Usage: /codex-compact auto [on|off]", "warning");
+							if (!rest) {
+								const state = getAutoCompactState();
+								notify(ctx, "ORION auto-compaction: " + (state.enabled ? "on" : "off") + " (" + state.source + ")");
 								break;
 							}
-
+							if (rest !== "on" && rest !== "off") return notify(ctx, "Usage: /orion auto [on|off]", "warning");
+							const nextAuto = rest === "on";
 							runtimeAutoCompactOverride = nextAuto;
 							if (!nextAuto) {
 								pendingDownshiftModel = null;
@@ -1411,4 +1400,4 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 	};
 }
 
-export default createCodexCompactExtension();
+export default createOrionExtension();

@@ -142,7 +142,7 @@ async function main() {
 	console.log("[smoke] 1/2 PASSED: extension loaded cleanly.");
 
 	// Check 2: Real post-turn compaction persisted to a real Pi JSONL session
-	const sessionDir = mkdtempSync(join(tmpdir(), "pi-codex-compact-smoke-"));
+	const sessionDir = mkdtempSync(join(tmpdir(), "pi-orion-smoke-"));
 	try {
 		console.log("[smoke] 2/2 Testing real post-turn compaction end-to-end in Pi...");
 		const compactRes = await runPi(
@@ -167,10 +167,9 @@ async function main() {
 			],
 			{
 				// Force post-turn compaction to fire on a tiny absolute token limit for real E2E verification
-				PI_CODEX_COMPACT_TOKEN_LIMIT: "100",
-				PI_CODEX_COMPACT_ASYNC: "false",
-				PI_CODEX_COMPACT_KEEP_RECENT_TOKENS: "0",
-				PI_CODEX_COMPACT_USER_GOALS_TOKENS: "96",
+				PI_ORION_AUTO_COMPACT_TOKEN_LIMIT: "100",
+				PI_ORION_KEEP_RECENT_TOKENS: "0",
+				PI_ORION_USER_GOALS_TOKENS: "96",
 			},
 			options.timeoutSec,
 		);

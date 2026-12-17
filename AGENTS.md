@@ -2,7 +2,7 @@
 
 Project codename: **ORION**
 
-ORION is a working memory and evidence management extension for Pi. `pi-codex-compact` remains the package and repository name.
+ORION is a working memory and evidence management extension for Pi. Package: `pi-orion`. User interface: `/orion`, `orion.json`, `PI_ORION_*`.
 
 ## Where to look
 

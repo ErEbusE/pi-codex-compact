@@ -1,11 +1,11 @@
 {
   "name": "pi-orion",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "ORION for Pi: working memory and evidence for long-running tasks, with visible tool purposes, reversible folds and guarded handoffs.",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/ErEbusE/pi-codex-compact.git"
+    "url": "https://github.com/ErEbusE/pi-orion.git"
   },
   "type": "module",
   "keywords": [

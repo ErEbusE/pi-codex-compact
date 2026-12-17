@@ -1,6 +1,6 @@
 # ORION · Pi 的工作记忆与证据管理
 
-[![License: MIT](https://img.shields.io/github/license/ErEbusE/pi-codex-compact?label=license&color=blue)](./LICENSE)
+[![License: MIT](https://img.shields.io/github/license/ErEbusE/pi-orion?label=license&color=blue)](./LICENSE)
 
 **工作的连续性不依赖于思路的连续性。** ORION 帮助人和模型看清正在做什么、哪些事已发生、还有什么承诺没有兑现。模型可以沿用已有成果，也可以回到原始证据，发现上一轮把问题想错了。
 
@@ -13,6 +13,8 @@
 这是一个跨供应商的 Pi 扩展，包名为 `pi-orion`，统一使用 `/orion` 管理。借鉴 Codex CLI 的本地调度策略，不依赖托管压缩服务。状态保存在 Pi 原生会话中，禁用后仍可用 `pi --resume` 恢复，但没有 ORION 查询工具。
 
 研究：[问题认识](docs/research/COGNITION.md) · [三种恢复策略](docs/research/RECOVERY.md) · [Advisor、COMPASS 与认知多样性](docs/research/DIVERSITY.md)。讨论中的多模型协作与常驻笔记不是已启用功能。
+
+**验证范围**：目前的回归测试与本地回放检查工具、恢复和容量保护的行为，不证明成功率、注意力或成本有所改善。后续对照请同时标明任务集、模型、版本、预算、实际触发率和不确定性；特定条件下的观测不等于愿景的实现程度。
 
 ## 核心特性
 
@@ -34,7 +36,7 @@
 
 ## 安装
 
-在仓库根目录直接加载：
+从 [GitHub](https://github.com/ErEbusE/pi-orion) 获取源码，在仓库根目录直接加载：
 
 ```bash
 pi -e ./src/index.ts
@@ -149,7 +151,7 @@ ORION 沿用原有的结构化交接和增量合并提示；不另设可见正�
 
 ## 配置
 
-配置只读取 `orion.json` 与 `PI_ORION_*`，不自动合并旧文件或旧环境变量。替换版本前请先迁移设置，重载后用 `/orion status` 确认来源与模式。使用自定义页脚布局时，条目标识为 `pi-orion:context`。
+从 0.1 升级：把用户及项目目录下的 `codex-compact.json` 改名为 `orion.json`；按下表重新设置环境变量（包括 `PI_ORION_AUTO_COMPACT_PERCENT` 和 `PI_ORION_AUTO_COMPACT_TOKEN_LIMIT`）。不合并旧文件，不读旧环境变量。自定义页脚布局使用 `pi-orion:context`。重载后用 `/orion status` 确认来源与模式；已有会话无需改写。
 
 配置按以下顺序合并，后者覆盖前者：
 

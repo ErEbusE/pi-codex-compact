@@ -120,6 +120,40 @@ function formatMeter(view: MemoryView, rows: readonly Observation[]): string {
 	return `[ORION ctx ${capacity} | tools ~${tools} | total reclaimable ~${reclaimable}]`;
 }
 
+// Pi renders the summary before the retained history. Date the projected
+// records, not the provider's serialized messages or the task's completion.
+// Derive the cue from the branch so retries and forks need no mutable flag.
+function recoveryCue({ branch, projection }: MemoryView): string {
+	const cut = branch.findLastIndex(e => e.type === "compaction");
+	if (cut < 0 || !branch[cut].firstKeptEntryId || branch[cut].firstKeptEntryId === branch[cut].id) return "";
+	const newer = new Set<string>();
+	for (let i = cut + 1; i < branch.length; i++) {
+		const m = branch[i].message;
+		newer.add(branch[i].id);
+		if (m?.role === "assistant" && (m.stopReason === "error" || m.stopReason === "aborted") &&
+			Array.isArray(m.content) && !m.content.length) continue;
+		if (m?.role === "assistant" || m?.role === "toolResult") return "";
+	}
+
+	let assistants = 0, tools = 0;
+	let last = "none";
+	for (const { sourceEntry, messages } of projection) {
+		if (newer.has(sourceEntry.id)) continue;
+		for (const m of messages) {
+			if (m.role === "toolResult") tools++;
+			if (m.role !== "assistant") continue;
+			assistants++;
+			last = "other";
+			if (m !== sourceEntry.message || !Array.isArray(m.content)) continue;
+			if (m.content.some(p => p.type === "toolCall")) last = "tool call";
+			else if (m.stopReason === "stop" && m.content.some(p =>
+				p.type === "text" && typeof p.text === "string" && p.text.trim())) last = "reply (stop)";
+		}
+	}
+	if (!assistants && !tools) return "";
+	return ` [ORION replay after summary: pre-checkpoint assistant messages=${assistants}, tool results=${tools}; last assistant: ${last}]`;
+}
+
 function meter(view: MemoryView, tail: AgentLikeMessage, rows: readonly Observation[]): string {
 	const verify = tail?.role === "toolResult" && tail.toolName === MEMORY_TOOL && !tail.isError;
 	const request = verify ? (tail.details as { request?: MemoryRequest } | undefined)?.request : undefined;
@@ -145,6 +179,38 @@ function meter(view: MemoryView, tail: AgentLikeMessage, rows: readonly Observat
 	return line + ` Fold verified: ${count}/${ids.length}.`;
 }
 
+// Pi projects the summary *before* the retained suffix. Use branch order,
+// not projection order, wall clocks or tool call ids, to date the results.
+function beforeCheckpoint(branch: MemoryView["branch"], ids: ReadonlySet<string>) {
+	const cut = branch.findLastIndex(e => e.type === "compaction");
+	const prior = new Set<string>();
+	for (let i = 0; i < cut; i++) if (ids.has(branch[i].id)) prior.add(branch[i].id);
+	return prior;
+}
+
+/** Local, on demand only. Unlike inspect, includes small and fresh results.
+ * No raw results, removed calls, released copies or off-projection archives. */
+export function recentActivity({ branch, projection }: Pick<MemoryView, "branch" | "projection">): string {
+	const edits = branchEdits(branch);
+	const rows: { id: string; error: boolean }[] = [];
+	for (let i = projection.length - 1; i >= 0 && rows.length < 8; i--) {
+		const { sourceEntry, messages } = projection[i];
+		const result = messages[0];
+		if (result?.role !== "toolResult" || sourceEntry.message?.role !== "toolResult") continue;
+		const edit = edits.get(sourceEntry.id);
+		if (edit ? edit !== "toolResult" : result !== sourceEntry.message) continue;
+		rows.push({ id: sourceEntry.id, error: !!result.isError });
+	}
+	if (!rows.length) return "ORION · No tool results in the current view.";
+	const ids = new Set(rows.map(r => r.id));
+	const labels = observationLabels(projection, ids);
+	const prior = beforeCheckpoint(branch, ids);
+	return ["ORION · Recent tool results (oldest first; purpose is not evidence)",
+		...rows.reverse().map(({ id, error }) =>
+			(prior.has(id) ? "[pre-checkpoint] " : "") + (error ? "[error] " : "") + (labels.get(id) ?? "tool")),
+	].join("\n");
+}
+
 interface InspectPage {
 	folded: boolean;
 	offset: number;
@@ -155,7 +221,9 @@ function inspect(view: MemoryView, { folded, offset, limit }: InspectPage, all =
 	const rows = all.filter(o => o.folded === folded).sort((a, b) =>
 		folded ? b.tokens - a.tokens : b.savings - a.savings);
 	const page = rows.slice(offset, offset + limit);
-	const labels = observationLabels(view.projection, new Set(page.map(o => o.id)));
+	const ids = new Set(page.map(o => o.id));
+	const labels = observationLabels(view.projection, ids);
+	const prior = beforeCheckpoint(view.branch, ids);
 	const latest = view.branch.findLast(e => e.type === "compaction");
 	const next = offset + page.length;
 	return [composition(view), `Last checkpoint: ${latest?.id ?? "none"}`,
@@ -164,7 +232,8 @@ function inspect(view: MemoryView, { folded, offset, limit }: InspectPage, all =
 			const action = folded ? "folded" : o.kind === "release" ? "release" : "foldable";
 			const age = o.age === undefined ? "archived" : `${o.age} ago`;
 			const tag = o.isError ? " [error]" : !folded && o.autoWeight >= MIN_AUTO_TOKENS ? " [auto pool]" : "";
-			return `${o.id} ${action} ~${folded ? o.tokens : o.savings} ${age} | ${labels.get(o.id) ?? o.name}${tag}`;
+			const retained = o.age !== undefined && prior.has(o.id) ? " [pre-checkpoint]" : "";
+			return `${o.id} ${action} ~${folded ? o.tokens : o.savings} ${age} | ${labels.get(o.id) ?? o.name}${tag}${retained}`;
 		}),
 		...(next < rows.length ? [`Next offset: ${next}`] : []),
 	].join("\n");
@@ -215,7 +284,8 @@ export function withMeter(messages: AgentLikeMessage[], view: MemoryView): Agent
 			result[i] = { ...msg, content: [{ type: "text", text: inspect(view, saved.page, rows) }] };
 		}
 	}
-	const suffix = "\n\n" + meter(view, tail, rows);
+	const cue = messages.some(m => m.role === "compactionSummary") ? recoveryCue(view) : "";
+	const suffix = "\n\n" + meter(view, tail, rows) + cue;
 	const last = result[end] as typeof tail;
 	result[end] = typeof last.content === "string"
 		? { ...last, role: "user", content: last.content + suffix }

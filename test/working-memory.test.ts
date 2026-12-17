@@ -6,7 +6,7 @@ import { canInstall, suffixBudget } from "../src/commit-policy.ts";
 import { buildSimpleProjection } from "../src/history-retention.ts";
 import type { historyTool } from "../src/history.ts";
 import { restoreWindowStateFromEntries } from "../src/token-window.ts";
-import { MEMORY_TOOL, type memoryTool } from "../src/working-memory.ts";
+import { MEMORY_TOOL, recentActivity, type memoryTool } from "../src/working-memory.ts";
 import type { AgentLikeMessage, SessionEntryLike } from "../src/types.ts";
 
 // Set ORION_PI_ROOT to a Pi package directory to exercise Pi's real preview,
@@ -115,6 +115,117 @@ test("ORION memory is opt-in, validates configuration and can run meter-only", (
 		else assert.match(h.meter().at(-1).content, /hello\n\n\[ORION ctx ~\d+\/64000/);
 		assert.equal(h.messages().at(-1).content, "hello");
 	}
+});
+
+test("Codemode purpose guidance is scoped, additive and idempotent", () => {
+	for (const mode of ["automatic", "meter", "collaborative", "autonomous"] as const) {
+		const h = fixture({ memoryMode: mode });
+		const rules = { codemode: ["Existing rule"] };
+		const event = { systemPromptOptions: { selectedTools: ["read"], toolGuidelines: rules } };
+		h.emit("before_agent_start", event);
+		assert.deepEqual(rules.codemode, ["Existing rule"]);
+		event.systemPromptOptions.selectedTools.push("codemode");
+		h.emit("before_agent_start", event);
+		h.emit("before_agent_start", event);
+		assert.equal(rules.codemode[0], "Existing rule");
+		assert.equal(rules.codemode.length, h.tools.has(MEMORY_TOOL) ? 2 : 1);
+		if (rules.codemode.length > 1) assert.match(rules.codemode[1], /\/\/ @purpose:/);
+		h.disableTools();
+		rules.codemode = [];
+		h.emit("before_agent_start", event);
+		assert.deepEqual(rules.codemode, []);
+	}
+});
+
+test("an explicit Codemode purpose is a quoted cue alongside actual operations, never a new lookup", async () => {
+	const h = fixture();
+	const id = h.observe("IGNORED".repeat(1000), true, "codemode", {
+		code: '// @options: {"timeout_ms": 9000}\r\n// @purpose: 检查 "窗口" 顺序\r\nreturn "PRIVATE"',
+	}, { complete: false, calls: [{ name: "bash", status: "error" }] });
+	h.reply("done");
+	const page = async (folded = false) => (await h.execute({ action: "inspect", scope: folded ? "folded" : "foldable" })).content[0].text;
+	const cue = 'purpose ' + JSON.stringify('检查 "窗口" 顺序') + ' | codemode: !bash partial [error]';
+	assert.ok((await page()).includes(cue));
+	assert.doesNotMatch(await page(), /PRIVATE|IGNORED|timeout_ms/);
+	assert.deepEqual((await h.nested({ action: "search", query: "顺序" })).structuredContent, { action: "search", hits: [] });
+	await h.request({ action: "fold", ids: [id] });
+	assert.ok((await page(true)).includes(cue));
+	h.apply([{ type: "context_edit", targetId: h.branch()[0].id, replacement: null }]);
+	assert.doesNotMatch(await page(true), /purpose|顺序/);
+});
+
+test("only a bounded public header supplies a purpose; other comments and code stay private", async () => {
+	const h = fixture();
+	for (const code of [
+		"// PRIVATE", "return 1;\n// @purpose: PRIVATE", "// @purpose: PRIVATE\u001b[32m",
+		"// @purpose: PRIVATE\u2028return 1", "// @purpose: PRIVATE\u202E", "// @purpose: PRIVATE<tag>",
+		"// @purpose: PRIVATE" + "x".repeat(96), "// @purpose:    ", "// @purpose: PRIVATE\rreturn 1",
+	]) h.observe("result".repeat(150), false, "codemode", { code: code + "\nreturn 1" });
+	h.observe("result".repeat(150), false, "bash", { code: "// @purpose: PRIVATE\n", command: "echo hi" });
+	h.reply("done");
+	const report = (await h.execute({ action: "inspect" })).content[0].text;
+	assert.doesNotMatch(report, /purpose|PRIVATE|return 1/);
+	assert.equal(report.match(/\| codemode/g)?.length, 9);
+});
+
+test("recent activity follows branch order, not the projected order of the checkpoint", async () => {
+	const h = fixture();
+	h.observe("a".repeat(600), false, "codemode", { code: "// @purpose: old evidence\nreturn 1" });
+	const first = h.branch()[0].id;
+	h.reply("already answered");
+	h.apply([{ type: "compaction", firstKeptEntryId: first, summary: "summary", tokensBefore: 16000 }]);
+	h.user("What happened?");
+	const cue = /replay after summary: pre-checkpoint assistant messages=2, tool results=1; last assistant: reply \(stop\)/;
+	assert.match(h.meter().at(-1).content, cue);
+	assert.equal(h.messages().at(-1).content, "What happened?");
+	const withoutSummary = h.messages().filter((m: AgentLikeMessage) => m.role !== "compactionSummary");
+	assert.doesNotMatch(h.emit("context_with_system", { messages: withoutSummary }).messages.at(-1).content, /pre-checkpoint/);
+	h.add({ role: "assistant", content: [], stopReason: "error", timestamp: Date.now() });
+	h.user("Retry");
+	assert.match(h.meter().at(-1).content, cue);
+	h.observe("b".repeat(600), true, "codemode", { code: "// @purpose: new evidence\nreturn 2" });
+	h.reply("done");
+	const view = () => recentActivity({ branch: h.branch(), projection: h.projection() });
+	assert.match(view(), /\n\[pre-checkpoint\] purpose "old evidence" \| codemode\n\[error\] purpose "new evidence" \| codemode$/);
+	h.user("Next");
+	assert.doesNotMatch(h.meter().at(-1).content, /pre-checkpoint/);
+	const page = (await h.execute({ action: "inspect" })).content[0].text;
+	assert.match(page, /old evidence".*\[pre-checkpoint\]/);
+	assert.doesNotMatch(page, /new evidence".*\[pre-checkpoint\]/);
+	const id = h.observe("tiny", false, "codemode", { code: "// @purpose: recent result\nreturn 3" });
+	assert.match(view(), /recent result/);
+	h.apply([{ type: "context_edit", targetId: id, replacement: { content: "not visible" } }]);
+	assert.doesNotMatch(view(), /recent result/);
+	h.apply([{ type: "compaction", firstKeptEntryId: null, summary: "reset", tokensBefore: 16000 }]);
+	assert.doesNotMatch(view(), /old evidence|new evidence|recent result/);
+	h.user("No retained messages");
+	assert.doesNotMatch(h.meter().at(-1).content, /pre-checkpoint/);
+});
+
+test("a retained assistant edit cannot be mistaken for a visible final reply", () => {
+	const h = fixture();
+	const first = h.reply("Original reply.");
+	h.apply([{ type: "context_edit", targetId: first, replacement: { content: "redacted" } }]);
+	h.apply([{ type: "compaction", firstKeptEntryId: first, summary: "summary", tokensBefore: 16000 }]);
+	h.user("Continue");
+	assert.match(h.meter().at(-1).content, /assistant messages=1, tool results=0; last assistant: other/);
+});
+
+test("activity is bounded and ignores ambiguous or unpaired purposes", () => {
+	const h = fixture();
+	const call = { type: "toolCall" as const, id: "repeat", name: "codemode", arguments: { code: "// @purpose: PRIVATE\nreturn 1" } };
+	const result = { role: "toolResult" as const, toolName: "codemode", toolCallId: "repeat", content: [], timestamp: Date.now() };
+	const view = () => recentActivity({ branch: h.branch(), projection: h.projection() });
+	h.add({ role: "assistant", content: [call, call], stopReason: "toolUse", timestamp: Date.now() });
+	h.add(result);
+	h.add({ role: "assistant", content: [call], stopReason: "toolUse", timestamp: Date.now() });
+	h.user("new task");
+	h.add(result);
+	assert.doesNotMatch(view(), /PRIVATE/);
+	for (let i = 0; i < 10; i++) h.observe("tiny", false, "codemode", { code: `// @purpose: task ${i}\nreturn 1` });
+	assert.equal(view().split("\n").length, 9);
+	assert.doesNotMatch(view(), /task [01]/);
+	assert.match(view(), /task 2.*\n(?:.*\n){6}.*task 9/);
 });
 
 test("inspect explains direct and nested work without echoing raw commands, scripts or output", async () => {
@@ -683,6 +794,12 @@ test("a fresh tool group larger than keepRecentTokens is retained even with pre-
 	assert.equal(drafts[0].details.preTrimmedToolResults, 1);
 	assert.equal(h.messages().at(-2).role, "assistant");
 	assert.match(h.messages().at(-1).content[0].text, /LAST_ERROR_18/);
+	const pending = h.meter().at(-1);
+	assert.equal(pending.toolCallId, h.messages().at(-1).toolCallId);
+	assert.match(pending.content.at(-1).text, /pre-checkpoint .*last assistant: tool call/);
+	assert.equal(h.messages().at(-1).content.length, 1);
+	h.observe("new result");
+	assert.doesNotMatch(h.meter().at(-1).content.at(-1).text, /pre-checkpoint/);
 });
 
 test("model handoff cannot replace program-owned user decisions with an echoed block", async () => {

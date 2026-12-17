@@ -14,7 +14,7 @@ const work = join(dir, "work");
 const session = join(dir, "probe.jsonl");
 const fixture = "orion-fixture";
 const steps = [
-	["codemode", { code: 'await tools.write({path:"large.txt",content:"data".repeat(5000)});return "OBSERVATION".repeat(1600)' }],
+	["codemode", { code: '// @purpose: Check file tracking\nawait tools.write({path:"large.txt",content:"data".repeat(5000)});return "OBSERVATION".repeat(1600)' }],
 	["orion_memory", { action: "inspect", scope: "folded" }],
 	["orion_memory", { action: "checkpoint", memory: "ORION_HANDOFF. Verify the file." }],
 	["orion_memory", { action: "files", query: "large.txt" }],
@@ -48,7 +48,8 @@ const server = createServer(async (req, res) => {
 		assert.ok(index <= steps.length, "unexpected extra request");
 		let data = "";
 		for await (const chunk of req) data += chunk;
-		const { model, tools, input } = JSON.parse(data);
+		const { model, tools, input, instructions } = JSON.parse(data);
+		if (index === 0) assert.match(JSON.stringify([instructions, input]), /\/\/ @purpose:/);
 		assert.equal(model, fixture);
 		assert.ok(tools.some(t => t.name === "orion_memory"));
 		assert.ok(!tools.some(t => t.name === "orion_history"));
@@ -57,6 +58,7 @@ const server = createServer(async (req, res) => {
 			const report = input.at(-1).output;
 			assert.match(report, /1 folded .*\n\S+ folded ~/);
 			assert.doesNotMatch(report, /before boundary/);
+			assert.match(report, /purpose "Check file tracking".*codemode: write/);
 			assert.match(report, /Auto-folded: 1\./);
 			assert.equal(report.split("[ORION ctx").length, 2);
 		}
@@ -65,7 +67,7 @@ const server = createServer(async (req, res) => {
 			assert.equal(replay.split("ORION_HANDOFF").length - 1, 1);
 			assert.match(replay, /<file-index>/);
 			assert.match(replay, /ANCHOR/);
-			assert.doesNotMatch(replay, /large\.txt|OBSERVATION|function_call/);
+			assert.doesNotMatch(replay, /large\.txt|OBSERVATION|function_call|Check file tracking/);
 		}
 		if (index === 4) assert.match(input.at(-1).output, /modified .*large\.txt/);
 		if (index === 5) assert.match(input.at(-1).output, /FOUND/);
@@ -104,7 +106,7 @@ try {
 	const [cut] = rows.filter(r => r.type === "compaction");
 	assert.equal(cut.details.strategy, "model_checkpoint");
 	assert.deepEqual(cut.details.modifiedFiles, [join(work, "large.txt")]);
-	console.log("PASS: ORION handoff, file supplement, file index and Codemode history (loopback only).");
+	console.log("PASS: ORION purpose, handoff, file supplement, file index and Codemode history (loopback only).");
 } catch (error) {
 	throw failure ?? error;
 } finally {

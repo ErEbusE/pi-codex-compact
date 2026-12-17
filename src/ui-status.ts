@@ -194,7 +194,7 @@ export function formatDetailedStatusReport(input: {
 			: `Auto-compact: ${autoCompactEnabled ? "on" : "off"}`;
 
 	const lines: string[] = [
-		`Codex Compact status`,
+		`ORION status`,
 		`Extension: ${config.enabled ? "enabled" : "disabled (fallback to Pi built-in)"}`,
 		autoCompactLine,
 		`Model: ${effectiveModelKey ?? "unknown"}`,
@@ -269,7 +269,7 @@ const SUBCOMMAND_COMPLETIONS: readonly CommandAutocompleteItem[] = [
 
 const AUTO_ARG_COMPLETIONS: readonly CommandAutocompleteItem[] = [
 	{ value: "auto on", label: "auto on", description: "Enable auto-compaction for this session" },
-	{ value: "auto off", label: "auto off", description: "Disable auto-compaction for this session (manual /compact still uses Codex Compact)" },
+	{ value: "auto off", label: "auto off", description: "Disable auto-compaction for this session (manual /compact still uses ORION)" },
 ];
 
 function splitFirstToken(input: string): { token: string; rest: string } {
@@ -348,14 +348,15 @@ export function formatCommandHelp(): string {
 		"Usage: /codex-compact [auto [on|off] | status | reset-window | help]",
 		"",
 		"Commands:",
-		"  (no args)        Toggle the Codex Compact extension on/off (off falls back to Pi built-in).",
+		"  (no args)        Toggle the ORION extension on/off (off falls back to Pi built-in).",
 		"  auto [on|off]    Toggle or set auto-compaction for this session (follows Pi /settings by default).",
 		"  status           Show extension status, auto-compact state, effective config, sources, and warnings.",
 		"  reset-window     Reset the current window baseline.",
 		"  help             Show this help text.",
 		"",
-		"Manual compaction:",
-		"  Use Pi's built-in /compact [instructions] (handled by Codex Compact whenever the extension is enabled).",
+		"Related commands:",
+		"  /orion           Show recent tool activity without changing any settings.",
+		"  /compact [instructions]   Manual compaction (handled by ORION when enabled).",
 		"",
 		"Examples:",
 		"  /codex-compact",

@@ -824,6 +824,11 @@ describe("pi-codex-compact extension integration", () => {
 		try {
 			await h.emitSessionStart();
 
+			// The read-only activity view must not toggle settings or submit a prompt.
+			await h.runCommand("orion");
+			assert.match(h.notifications.at(-1)!.message, /ORION .*No tool results/);
+			assert.equal(h.streamCalls.length, 0);
+
 			// Argument completions are registered
 			const cmdDef = h.commands.get("codex-compact");
 			assert.ok(typeof cmdDef?.getArgumentCompletions === "function");
@@ -853,7 +858,7 @@ describe("pi-codex-compact extension integration", () => {
 			// status includes extension/auto-compact state and config sources
 			await h.runCommand("codex-compact", "status");
 			const statusMsg = h.notifications[h.notifications.length - 1].message;
-			assert.match(statusMsg, /Codex Compact status/);
+			assert.match(statusMsg, /ORION status/);
 			assert.match(statusMsg, /Extension: enabled/);
 			assert.match(statusMsg, /Auto-compact: on \(Pi \/settings\)/);
 			assert.match(statusMsg, /baseline 25000/);
@@ -877,6 +882,8 @@ describe("pi-codex-compact extension integration", () => {
 			await h.runCommand("codex-compact", "");
 			assert.equal(h.statusByKey.get(STATUS_KEY), undefined);
 			assert.match(h.notifications[h.notifications.length - 1].message, /disabled.*Pi built-in/i);
+			await h.runCommand("orion");
+			assert.match(h.notifications.at(-1)!.message, /ORION is disabled/);
 			const bypassed = await h.emitSessionBeforeCompact({ reason: "manual" });
 			assert.equal(bypassed, undefined);
 

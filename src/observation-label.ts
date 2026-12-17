@@ -8,7 +8,7 @@ function toolName(name: unknown): string {
 	return typeof name === "string" && /^[\w.:-]{1,40}$/.test(name) ? name : "tool";
 }
 
-// Describe intent, never replay shell arguments, search terms, JS, or result content.
+// Describe the operation, never replay shell arguments, search terms, JS, or result content.
 function detail(name: string, args: unknown): string {
 	if (!record(args)) return "";
 	if (["read", "write", "edit", "grep", "find", "ls"].includes(name) && typeof args.path === "string") {
@@ -24,6 +24,17 @@ function detail(name: string, args: unknown): string {
 		return task?.[0].replace(/\s+/g, " ") ?? "";
 	}
 	return "";
+}
+
+// Public, model-authored intent, not an observation. Only read a bounded
+// header, never a comment found inside a script, string, argument or result.
+function purpose(args: unknown): string | undefined {
+	if (!record(args) || typeof args.code !== "string") return;
+	const match = /^(?:\/\/ @options: [^\r\n\u2028\u2029]{1,512}\r?\n)?\/\/ @purpose: ([^\r\n]{1,192})\r?\n/.exec(args.code.slice(0, 768));
+	const value = match?.[1];
+	if (!value || /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}<>]/u.test(value)) return;
+	const text = value.trim();
+	return text && Array.from(text).length <= 96 ? JSON.stringify(text) : undefined;
 }
 
 function label(message: ToolResultLikeMessage, args: unknown): string {
@@ -58,24 +69,32 @@ function replyLabel(text: string): string {
  * Archived folds remain recallable but lose labels when the source leaves the projection. */
 export function observationLabels(projection: readonly ProjectedEntryLike[], ids: ReadonlySet<string>) {
 	const labels = new Map<string, string>();
-	const calls = new Map<string, { name: string; args: unknown }>();
+	const calls = new Map<string, { name: string; args: unknown } | null>();
 	for (const { sourceEntry, messages } of projection) {
+		// Even a removed turn breaks the pairing. Never label from rewritten calls.
+		if (sourceEntry.message?.role === "assistant" || sourceEntry.message?.role === "user" ||
+			sourceEntry.type === "compaction") calls.clear();
 		for (const message of messages) {
 			if (message.role === "assistant") {
-				calls.clear();
-				if (!Array.isArray(message.content)) continue;
-				if (ids.has(sourceEntry.id) && message.stopReason === "stop" && message === sourceEntry.message) {
+				if (message !== sourceEntry.message || !Array.isArray(message.content)) continue;
+				if (ids.has(sourceEntry.id) && message.stopReason === "stop") {
 					const first = message.content.find(p => p.type === "text" && typeof p.text === "string" && p.text.trim());
 					if (first?.type === "text" && typeof first.text === "string") labels.set(sourceEntry.id, replyLabel(first.text));
 				}
 				for (const p of message.content) {
 					if (p.type === "toolCall" && typeof p.id === "string" && typeof p.name === "string") {
-						calls.set(p.id, { name: p.name, args: p.arguments });
+						// A duplicate id inside a parallel group is ambiguous.
+						calls.set(p.id, calls.has(p.id) ? null : { name: p.name, args: p.arguments });
 					}
 				}
-			} else if (message.role === "toolResult" && ids.has(sourceEntry.id)) {
+			} else if (message.role === "toolResult") {
 				const call = calls.get(message.toolCallId);
-				labels.set(sourceEntry.id, label(message, call?.name === message.toolName ? call.args : undefined));
+				calls.delete(message.toolCallId);
+				if (!ids.has(sourceEntry.id)) continue;
+				const args = call?.name === message.toolName ? call.args : undefined;
+				const intent = message.toolName === "codemode" ? purpose(args) : undefined;
+				const action = label(message, args);
+				labels.set(sourceEntry.id, intent ? `purpose ${intent} | ${action}` : action);
 			}
 		}
 	}

@@ -1,5 +1,5 @@
 /**
- * Pi Extension entry point for pi-codex-compact.
+ * ORION extension entry point for Pi (package: pi-codex-compact).
  *
  * Bridges Pi's runtime lifecycle hooks and commands to the host-independent
  * core modules. Intentionally avoids runtime imports from @earendil-works/*
@@ -8,7 +8,7 @@
 
 import { historyTool } from "./history.ts";
 import { canInstall, suffixBudget } from "./commit-policy.ts";
-import { boundaryRequest, foldDrafts, handoffHistory, hasMemoryActions, MEMORY_TOOL, memoryTool, withMeter, type MemoryView } from "./working-memory.ts";
+import { boundaryRequest, foldDrafts, handoffHistory, hasMemoryActions, MEMORY_TOOL, memoryTool, recentActivity, withMeter, type MemoryView } from "./working-memory.ts";
 import type { ExtensionConfig } from "./config.ts";
 import { watch as watchFs, type FSWatcher } from "node:fs";
 import {
@@ -842,7 +842,7 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 			if (configWarnings.length > 0) {
 				notify(
 					ctx,
-					`Codex Compact config warnings (${configWarnings.length}): ${configWarnings[0]}`,
+					`ORION config warnings (${configWarnings.length}): ${configWarnings[0]}`,
 					"warning",
 				);
 			}
@@ -994,11 +994,21 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 			refreshStatus(ctx);
 		});
 
-		pi.on("before_agent_start", (_event: any, ctx: any) => {
+		pi.on("before_agent_start", (event: any, ctx: any) => {
 			const currentModel = ctx?.model as ModelLike | undefined;
 			if (!currentModel) {
 				refreshStatus(ctx);
 				return;
+			}
+
+			// Attach to the active Codemode tool, not to every request or tool
+			// schema. Pi's normal script preview already shows the header.
+			const options = event.systemPromptOptions;
+			if (options?.selectedTools?.includes("codemode") && options.toolGuidelines &&
+				memoryAvailable() && getEffectiveConfig(currentModel).enabled) {
+				const hint = "For non-obvious Codemode calls, add a short public goal as `// @purpose: ...` on the first line (after any `// @options:`). No secrets or assumed results.";
+				const rules = options.toolGuidelines.codemode ?? [];
+				if (!rules.includes(hint)) options.toolGuidelines.codemode = [...rules, hint];
 			}
 
 			const resolved = getEffectiveAutoTriggerConfig(currentModel);
@@ -1112,7 +1122,7 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 				const message = error instanceof Error ? error.message : String(error);
 				notify(
 					ctx,
-					`Codex Compact failed (${message}); falling back to Pi built-in compaction.`,
+					`ORION checkpoint failed (${message}); falling back to Pi built-in compaction.`,
 					"warning",
 				);
 				return undefined;
@@ -1278,13 +1288,22 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 		});
 
 		// =========================================================================
-		// Slash Command: /codex-compact
+		// Read-only activity and the existing administrative command.
 		// =========================================================================
 
 		if (typeof pi?.registerCommand === "function") {
+			pi.registerCommand("orion", {
+				description: "Show recent tool activity and purposes in the current view (read-only)",
+				handler: async (args: string, ctx: any) => {
+					if (args?.trim()) return notify(ctx, "Usage: /orion · Settings: /codex-compact help", "info");
+					if (!getEffectiveConfig(ctx.model).enabled) return notify(ctx, "ORION is disabled.", "info");
+					const branch = getBranchEntries(ctx);
+					notify(ctx, recentActivity({ branch, projection: project(ctx, branch) }));
+				},
+			});
 			pi.registerCommand("codex-compact", {
 				description:
-					"Toggle Codex Compact extension (subcommands: auto, status, reset-window, help)",
+					"Toggle ORION (subcommands: auto, status, reset-window, help)",
 				getArgumentCompletions: (prefix: string) =>
 					getCodexCompactArgumentCompletions(prefix),
 				handler: async (args: string, ctx: any) => {
@@ -1306,8 +1325,8 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 							notify(
 								ctx,
 								nextEnabled
-									? "Codex Compact extension enabled."
-									: "Codex Compact extension disabled (using Pi built-in compaction).",
+									? "ORION extension enabled."
+									: "ORION extension disabled (using Pi built-in compaction).",
 								"info",
 							);
 							break;
@@ -1334,7 +1353,7 @@ export function createCodexCompactExtension(deps?: CodexCompactExtensionDeps): (
 							refreshStatus(ctx);
 							notify(
 								ctx,
-								`Codex Compact auto-compaction ${nextAuto ? "enabled" : "disabled"} for this session${
+								`ORION auto-compaction ${nextAuto ? "enabled" : "disabled"} for this session${
 									!resolved.enabled ? " (extension is currently disabled)" : ""
 								}.`,
 								"info",
